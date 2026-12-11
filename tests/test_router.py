@@ -119,8 +119,12 @@ def test_custom_adapter_registration():
 
 
 def test_source_router_step30_adapters():
-    """Test routing for TESL Ontario, HEPI, and EngagementHQ known domains."""
-    router = SourceRouter()
+    """Archived routing remains available through explicit adapter injection."""
+    from src.collectors.tesl_ontario import TESLOntarioAdapter
+    from src.collectors.hepi import HEPIAdapter
+    from src.collectors.engagement_hq import EngagementHQAdapter
+
+    router = SourceRouter([TESLOntarioAdapter(), HEPIAdapter(), EngagementHQAdapter()])
 
     r1, a1 = router.route("https://blog.teslontario.org/post-1")
     assert r1.supported is True
@@ -136,8 +140,10 @@ def test_source_router_step30_adapters():
 
 
 def test_source_router_route_by_html():
-    """Test post-fetch route_by_html platform detection."""
-    router = SourceRouter()
+    """Test explicit archived post-fetch probing."""
+    from src.collectors.engagement_hq import EngagementHQAdapter
+
+    router = SourceRouter([EngagementHQAdapter()])
 
     # Pre-fetch fails on custom government domain
     r_pre, a_pre = router.route("https://custom-city.gov/consultation/ai")

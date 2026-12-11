@@ -1,5 +1,6 @@
 from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
+from src.models.discovery_provenance import DiscoveryProvenance
 
 
 class CandidateArticle(BaseModel):
@@ -9,6 +10,8 @@ class CandidateArticle(BaseModel):
     """
     title: str = Field(description="Headline title of candidate article")
     url: str = Field(description="Cleaned, validated candidate article URL")
+    original_url: Optional[str] = None
+    provenance: DiscoveryProvenance | None = None
     platform: str = Field(description="Platform name (e.g., Yahoo News, MSN)")
     source_domain: str = Field(description="Domain name (e.g., news.yahoo.com, www.msn.com)")
     snippet: Optional[str] = Field(default=None, description="Summary snippet from discovery RSS/metadata")
@@ -39,6 +42,7 @@ class SourceDiscoveryDiagnostics(BaseModel):
     confirmed_new_candidates: int = Field(default=0, description="Confirmed new candidates accepted into pool (snapshot verified)")
     unverified_candidates: int = Field(default=0, description="Eligible candidates accepted without database verification")
     shortfall: int = Field(default=0, description="Shortfall from target (target - confirmed_new) if target specified")
+    local_duplicates_excluded: int = 0
     db_duplicates_excluded: int = Field(default=0, description="Candidates rejected because they already exist in Supabase snapshot")
     db_excluded_urls: List[Dict[str, Optional[str]]] = Field(default_factory=list, description="List of candidate URLs excluded because they matched accessible Supabase records, along with their matching stored URL if available")
     db_verification_status: str = Field(default="disabled", description="Supabase verification state: 'complete', 'empty', 'failed', 'incomplete', 'disabled'")
@@ -67,6 +71,9 @@ class DiscoveryRunDiagnostics(BaseModel):
     yahoo: SourceDiscoveryDiagnostics = Field(default_factory=lambda: SourceDiscoveryDiagnostics(source_name="Yahoo News"))
     msn: SourceDiscoveryDiagnostics = Field(default_factory=lambda: SourceDiscoveryDiagnostics(source_name="MSN"))
     total_candidates_returned: int = Field(default=0, description="Total candidates returned after merging")
+    local_history_warnings: List[str] = Field(default_factory=list)
+    db_records_examined: int = 0
+    combined_shortfall: Optional[int] = None
     overall_termination: str = Field(default="completed", description="Overall summary termination status")
     db_verification_status: str = Field(default="disabled", description="Overall Supabase verification state")
 
@@ -92,6 +99,10 @@ class DiscoveryRunDiagnostics(BaseModel):
             lines.append(f"• Database Verification: Status [{self.db_verification_status}]")
         else:
             lines.append("• Database Verification: Disabled (No database snapshot provided; candidates are unverified)")
+        lines.append(f"    - Supabase records examined: {self.db_records_examined} (RLS-visible)")
+        if self.combined_shortfall is not None:
+            lines.append(f"    - Legacy combined shortfall: {self.combined_shortfall}")
+        lines.extend(self.local_history_warnings)
         for src in (self.yahoo, self.msn):
             if src.pages_attempted == 0 and src.requests_made == 0:
                 continue
@@ -106,7 +117,7 @@ class DiscoveryRunDiagnostics(BaseModel):
                 else:
                     lines.append(
                         f"    - Target & Yield: Target {src.target_confirmed_new} -> {src.unverified_candidates} eligible/unverified "
-                        f"(DB Verification: Disabled, 0 confirmed new)"
+                        f"(DB Verification: Disabled, eligible shortfall: {max(0, src.target_confirmed_new - src.unverified_candidates)})"
                     )
 
             if src.db_excluded_urls:
@@ -117,6 +128,8 @@ class DiscoveryRunDiagnostics(BaseModel):
                     cand_u = item.get("candidate_url", "")
                     stored_u = item.get("stored_url")
                     lines.append(f"        * Candidate URL: {cand_u}")
+                    if item.get("database_id"):
+                        lines.append(f"          Database ID: {item['database_id']} ({item.get('reason')})")
                     if stored_u:
                         lines.append(f"          Stored URL:    {stored_u}")
                     else:
@@ -130,7 +143,8 @@ class DiscoveryRunDiagnostics(BaseModel):
                 f"    - RSS Feed: {src.raw_items_in_responses} total item(s) in responses ({src.items_processed} processed)"
             )
             lines.append(
-                f"    - Exclusions: {src.repeated_urls_in_search} duplicates, "
+                f"    - Exclusions: {src.repeated_urls_in_search} within-run, "
+                f"{src.db_duplicates_excluded} database, {src.local_duplicates_excluded} local, "
                 f"{src.rejected_keywords} keyword mismatch, "
                 f"{src.rejected_unsupported_urls} unsupported/invalid, "
                 f"{src.rejected_dates} date mismatch"

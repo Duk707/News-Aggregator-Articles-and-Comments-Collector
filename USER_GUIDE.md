@@ -65,21 +65,18 @@ Key capabilities include:
 
 The standalone Windows executable package (`NewsArticleCollector.exe`, ~334 MB) bundles a Python runtime and Playwright Chromium browser binaries (both standard Chromium and Chromium Headless Shell). No Python installation, Git commands, or separate Playwright setup is required to run the packaged application.
 
-- **Local Working Build**: In this repository workspace, the verified executable is located at `dist-new/NewsArticleCollector.exe`.
 - **GitHub Releases (When Published)**: When an official release asset is published to GitHub Releases, users can download `NewsArticleCollector.exe` directly from the project's Releases page without compiling from source.
 
 #### Running the Executable
-1. Locate `NewsArticleCollector.exe` (in `dist-new/` from a local build, or downloaded from a published GitHub Release).
+1. Locate `NewsArticleCollector.exe` and its accompanying `SHA256SUMS.txt`.
 2. Place `NewsArticleCollector.exe` in any normal writable folder on your computer.
 3. Double-click `NewsArticleCollector.exe` to launch the graphical interface directly.
 
-#### Handling the Windows SmartScreen Warning
-Because this research prototype application is not signed with an expensive commercial code-signing certificate, Windows SmartScreen may present a prompt stating *"Windows protected your PC"* or *"Unknown Publisher"*.
+#### Unsigned executable and checksum
 
-To proceed when using a verified executable obtained from the official project repository or built locally:
-1. Click the **"More info"** link on the SmartScreen dialog.
-2. Click the **"Run anyway"** button.
-3. The application will launch normally.
+Windows SmartScreen may show an unknown publisher. Obtain the executable and checksum from the project owner or official release. Compare `Get-FileHash ./NewsArticleCollector.exe -Algorithm SHA256` with `SHA256SUMS.txt`.
+
+This build is an academic research prototype. Chromium runs with its sandbox disabled and accepts invalid HTTPS certificates. The Supabase client can accept HTTP connections and follow redirects. The legacy JWT key filter can accept elevated keys, and server errors may expose submitted details. Keep Supabase disabled for general evaluation. If you use it in a controlled test, supply your own publishable or legacy anon key and verify the destination's permissions and Row Level Security policies.
 
 ---
 
@@ -137,8 +134,8 @@ The main desktop window is organized into 4 vertical sections:
      - **Tab 1: Execution Progress Log**: Real-time logging of article downloads, extraction events, and status updates.
      - **Tab 2: Research Article Results**: Interactive table of extracted articles with a resizable **Selected Article Inspection Panel**.
      - **Tab 3: Collection Run Summary**: Aggregate metrics summary of the completed run.
-     - **Tab 4: Supabase Articles Staging**: Interactive table showing all 14 Supabase `public.articles` schema columns with full un-truncated text detail panel.
-     - **Tab 5: Supabase Comments Staging**: Interactive table showing all 5 Supabase `public.comments` schema columns with full un-truncated text detail panel.
+     - **Tab 4 (Supabase Articles Staging)** shows all 16 supported article columns. The detail panel includes the full body, keyword, source, and source type.
+     - **Tab 5: Supabase Comments Staging**: Interactive table showing all 6 Supabase `public.comments` schema columns with full un-truncated text detail panel.
 4. **4. Generated Dataset Outputs Panel**:
    - Displays default output paths (`data/output/articles.json`, `data/output/articles.csv`, `data/output/comments.csv`).
    - Displays real-time **Supabase Staging Status** indicator.
@@ -189,17 +186,15 @@ Click **"Discover Candidates..."** in Section 1 to open the **Candidate Article 
 ### Supabase Read-Only Duplicate Checking
 
 - **"Check existing URLs in Supabase (read-only)"**:
-  - When enabled, candidate URLs are checked in real time against existing records in your Supabase database before being presented in the preview table.
-  - Excluded duplicates are tracked in real time, and the candidate table displays an active **DB Status** column:
-    - **`New`**: URL was verified against Supabase and does not exist in the database.
-    - **`Unverified`**: URL has not been checked against Supabase (e.g., if duplicate checking is disabled or credentials are not configured).
-  - This check is strictly read-only and performs zero write operations.
+  - Both discovery modes compare candidates with a complete read-only snapshot of the article metadata visible to the current database role. Saved local history and duplicate inputs are checked in both modes.
+  - **`New`** indicates no confirmed URL or platform identity match among visible database records. **`Unverified`** indicates unchecked discovery. Diagnostics show records examined, exclusions and matched database IDs.
+  - If the read cannot finish, the dialog reports the reason before offering an explicit unchecked search.
 
 ### Candidate Discovery Behavior & Pagination
 
 Candidate Discovery uses Bing News RSS as its underlying search index:
 - **Keyset & Offset Pagination**: RSS pages are queried incrementally (`first=1`, `first=11`, `first=21`, ...) up to 10 pages per source.
-- **Per-Source Early Stopping**: If an RSS offset query returns 0 new unique candidates for a source, the discovery engine terminates pagination for that source immediately to prevent redundant requests.
+- **Bounded Pagination**. Pages of known database or local duplicates can be followed by eligible results. Both modes keep their request and page limits. Targeted discovery displays the shortfall if a source stops below its target.
 - **Source Balancing**: Candidate pools from enabled sources are merged using balanced round-robin selection so both platforms are fairly represented.
 - **Tracking Parameter Removal**: Analytics and tracking query parameters (e.g., `utm_source`, `gclid`, `ncid`) are automatically stripped from candidate links.
 
@@ -223,12 +218,13 @@ Candidate Discovery automatically parses and normalizes publication timestamps p
 In **Section 2 (Collection Parameters & Operational Controls)**, adjust settings before starting:
 
 - **Inter-Article Delay (sec)**: Sets request delay between articles (e.g. 2.0s).
-- **Max Articles (limit)**: Maximum number of articles to process in the run.
+- **Max Articles (limit)**. Confirmed duplicate skips leave room for other submitted URLs. Browser attempts have a separate cap of twice this limit.
 - **Max Comments / Article**: Sets comment collection depth per article (e.g., 50, 100). Set to `0` to extract article text only.
 - **Navigation Timeout (sec)**: Browser page navigation timeout threshold (e.g. 30s).
-- **Topic / Research Label**: Optional research label attached to dataset records.
+- **Topic / Research Label** identifies a collection for local research. Each imported candidate keeps the query, ordered Include and Exclude Keywords, and ALL or ANY mode from its own discovery run.
+- **Assign Keyword...** records an explicit keyword for selected manual or file-loaded URLs. These inputs otherwise export with a blank keyword. The URL box starts empty. A changed or removed URL loses its previous input provenance.
 
-Click **"Start Collection"** to begin. The progress bar and status log will update in real time.
+**Start Collection** screens manual, file-loaded, and discovery URLs together. With **Verify collection against Supabase (read-only)** enabled, the app reads a fresh snapshot and stops if verification is incomplete. Clearing the checkbox selects unchecked collection with local and within-run duplicate checks. If every URL is excluded, Chromium stays closed. **Retry incomplete local collections** allows another attempt when a saved article has incomplete comments and no existing database match has been confirmed. A cancelled run leaves the last saved export available.
 
 ---
 
@@ -256,26 +252,27 @@ Once collection completes, dataset files are generated and available in several 
 
 ### 1. Standard Exports (JSON & CSV)
 
-Saved automatically in `data/output/`:
+Saved automatically in `data/output/runs/<UTC timestamp>-<run ID>/`. Earlier exports remain in their original directories. **Open Output Folder** opens the most recent successful run.
 - **`articles.json`**: Complete nested JSON file containing articles, full metadata, comment status metrics, and nested comment trees (with parent-child reply hierarchies).
 - **`articles.csv`**: Tabular CSV spreadsheet containing article metadata, original requested URL, canonical publisher URL, publication date, cleaned body text, and comment metrics.
-- **`comments.csv`**: Tabular CSV spreadsheet containing individual comment records (comment ID, author display name, comment text, timestamp, reactions, parent comment ID, reply depth). Each comment row contains an `article_url` foreign key linking it back to its parent article in `articles.csv`.
+- **`comments.csv`**: Individual comments and replies. Join `comments.article_id` to `articles.article_id`. When a canonical URL belongs to another platform or would collide, this join uses the requested platform URL. The article's original and canonical URLs remain available in the article data.
 
 ### 2. Supabase Staging Preview & CSV Export
 
 - **Preview Tabs**: Switch to **Supabase Articles Staging** (Tab 4) or **Supabase Comments Staging** (Tab 5) to inspect the exact Supabase-shaped table rows before export. Selecting any table row opens its full un-truncated text in the bottom inspection panel.
 - **Validation Status**: Section 4 displays real-time validation status (e.g. valid, warnings, or invalid error details).
-- **Interactive Export**: Click **"Export Supabase CSVs..."** in Section 4 to open a folder dialog and export `articles_supabase.csv` (14 schema columns) and `comments_supabase.csv` (5 schema columns) to any chosen output directory.
+- **Interactive Export**. Use **Export Staging CSVs...** in Section 4 to save `articles_supabase.csv` and `comments_supabase.csv`. The article CSV includes `keyword` and `source_type`. Yahoo and MSN source values are `Yahoo` and `MSN`, and their source type is `News`. Verified-insert CSVs use the same columns. A publication date is derived only from publication metadata. Updated dates are still available in standard research exports.
 - **Temporary Staging IDs**: The staging dataset uses continuous negative integer IDs (`-1`, `-2`, ...) to preserve relational parent-child hierarchies without conflicting with positive database autoincrement IDs.
 
 ### 3. Direct Supabase Database Upload
 
-The **"Upload to Supabase..."** button in Section 4 provides a direct, authenticated upload path:
+The **Upload to Supabase...** button in Section 4 accepts a publishable/anon key and optional user login.
 - **Connection & Credentials Dialog**: Enter your public Supabase Project URL (`https://<ref>.supabase.co`) and Publishable/Anon Key. Credentials can be optionally saved locally to `data/config/supabase_client_config.json` (git-ignored).
-- **Zero Service Role Key & Memory-Only Auth**: Never uses or requests a `service_role` key. Optional user email/password authentication holds JWT access tokens strictly in memory without saving passwords or tokens to disk.
+- **Client key and optional login**. Use a publishable or legacy anon key only. Optional user login keeps the access token in memory. The save checkbox is selected by default and saves the project URL and client key on confirmed upload.
 - **Read-Only Dry Run**: Click **"Run Read-Only Dry Run"** to verify connection, API key validity, active session role, read visibility, and Article conflict Cases A-D prior to any database write. The dry run makes zero write requests (0 POSTs) and explicitly displays: `Write permission (INSERT) unverified until live upload`.
+- **Verified Insert Subset**. Case A rows and their comments are eligible for insertion. Case B rows already exist with matching content. Case C flags changed or insufficient content evidence. Case D reports ambiguous identity or a global hash conflict. Cases B, C and D stay in the research exports. **Export verified insert CSVs...** saves the Case A subset separately.
 - **Database Identity Translation**: Automatically converts temporary negative staging IDs (`-1`, `-101`) to real positive database IDs (`1001`, `5001`), omits missing `None` fields so database defaults (`now()`, `true`) apply, and inserts nested comment replies in topological order using real parent comment IDs.
-- **Post-Upload Summary Report**: Upon completion, a summary modal displays total articles/comments inserted, linked, skipped, or failed, alongside detailed audit record logs.
+- **Post-Upload Summary Report**. The app refreshes verification before writing. Comments can be written only for an article whose insertion this upload confirmed. The summary and run receipt distinguish confirmed inserts, existing rows, conflicts, failures, uncertainties, and skipped comments. The local exports provide recovery data after a partial upload.
 
 ---
 
@@ -301,6 +298,3 @@ When an article fails extraction or encounters an `EXTRACTION_ERROR`, diagnostic
 
 - 🏠 **[Project README](README.md)**: Overview, quick start, and system compatibility.
 - 🛠️ **[Developer Guide](DEVELOPER.md)**: System architecture, adapter design, API specifications, PyInstaller build setup, and testing.
-- 📋 **[Agent Rules](AGENTS.md)**: Engineering governance, approval gates, and source boundaries.
-- 🗄️ **[Archived Project Plan](docs/archive/PLAN.md)**: Original prototype specification (Steps 1–26).
-- 🗄️ **[Archived Build Steps](docs/archive/BUILD_STEPS.md)**: Historical implementation log (Steps 1–31).

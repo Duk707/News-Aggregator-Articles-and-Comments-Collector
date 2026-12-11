@@ -31,7 +31,9 @@ def test_map_article_basic():
     assert staged.id == -1
     assert staged.title == "Test Article Title"
     assert staged.content == "This is a test article body paragraph 1.\nThis is paragraph 2."
-    assert staged.source == "Reuters"
+    assert staged.source == "Yahoo"
+    assert staged.source_type == "News"
+    assert article.original_publisher == "Reuters"
     assert staged.created_at is None
     assert staged.url == "https://news.yahoo.com/test-article-123.html"
     assert staged.author == "John Doe"

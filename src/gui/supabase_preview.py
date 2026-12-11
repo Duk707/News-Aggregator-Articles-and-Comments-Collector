@@ -14,7 +14,7 @@ from src.integrations.supabase.models import (
 )
 
 
-# Column tuple definition for Articles (14 columns in exact schema contract order)
+# Column tuple definition for article staging.
 SUPABASE_ARTICLE_COLUMNS = (
     "id",
     "title",
@@ -29,7 +29,9 @@ SUPABASE_ARTICLE_COLUMNS = (
     "processing_status",
     "processing_note",
     "processed_at",
-    "is_relevant"
+    "is_relevant",
+    "keyword",
+    "source_type",
 )
 
 # Column tuple definition for Comments (6 columns in exact schema contract order)
@@ -58,7 +60,7 @@ def truncate_text(text: Optional[str], max_len: int = 55) -> str:
 
 def format_supabase_article_tree_row(row: SupabaseArticleRow) -> Tuple:
     """
-    Formats all 14 SupabaseArticleRow fields into a tuple for Treeview cell display,
+    Formats the SupabaseArticleRow fields into a tuple for Treeview cell display,
     applying text truncation to long strings for clean table presentation.
     """
     return (
@@ -75,7 +77,9 @@ def format_supabase_article_tree_row(row: SupabaseArticleRow) -> Tuple:
         row.processing_status or "(NULL)",
         row.processing_note or "(NULL)",
         row.processed_at or "(NULL)",
-        str(row.is_relevant) if row.is_relevant is not None else "(DB Default)"
+        str(row.is_relevant) if row.is_relevant is not None else "(DB Default)",
+        row.keyword or "",
+        row.source_type or "",
     )
 
 
@@ -104,7 +108,9 @@ def format_supabase_article_detail(row: SupabaseArticleRow) -> str:
         f"Staging ID:     {row.id} (Temporary negative bigint)",
         f"Title:          {row.title or '(None)'}",
         f"Article URL:    {row.url or '(None)'}",
-        f"Original Source:{row.source or '(None)'}",
+        f"Source:         {row.source or '(None)'}",
+        f"Keyword:        {row.keyword or '(NULL)'}",
+        f"Source Type:    {row.source_type or '(NULL)'}",
         f"Author:         {row.author or '(None)'}",
         f"Pub Date:       {row.published_date or '(None)'}",
         f"Created At:     {row.created_at or '(Omitted - Database Default now() will apply)'}",

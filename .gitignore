@@ -63,3 +63,17 @@ scratch/
 
 # Local application configuration
 /data/config/
+# Keep generated data and local release materials outside Git
+/data/
+/preserved-urls*.txt
+/release-v*/
+/.playwright-build/
+/architecture_audit/
+/metadata_gate1_evidence/
+/metadata_verification/
+/reliability_verification/
+/tools/
+storage_state.json
+*storage-state.json
+BrowserProfile/
+User Data/

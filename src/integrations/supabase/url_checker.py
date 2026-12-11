@@ -15,80 +15,8 @@ the absence of records hidden by RLS policies.
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional, Set, Tuple
-import urllib.parse
-
-from src.discovery.search import clean_tracking_params
+from src.collectors.identity import ArticleIdentity, IdentityIndex, IdentityRecord, canonicalize_url_key
 from src.integrations.supabase.client import SupabaseClient
-from src.utils.urls import normalize_url
-
-
-def canonicalize_url_key(url_str: Optional[str]) -> str:
-    """
-    Constructs a deterministic canonical lookup key for URL comparison:
-    1. Unwraps search click redirect wrappers (e.g. Bing News apiclick.aspx).
-    2. Cleans known analytics/tracking parameters (utm_*, ncid, gclid, etc.).
-    3. Validates that the URL has an absolute http/https scheme and non-empty hostname.
-       Returns empty string for invalid, missing, malformed, or non-http/https URLs.
-    4. Normalizes scheme and network location (hostname) to lowercase.
-    5. Strips default HTTP/HTTPS ports (:80, :443) from netloc if present.
-    6. Preserves case-sensitive URL path and meaningful trailing slashes.
-    7. Sorts functional query parameters deterministically by key and value.
-    8. Discards client-side fragments (#...).
-    
-    Returns an empty string if url_str is missing, invalid, or unparseable.
-    """
-    if not url_str or not isinstance(url_str, str) or not url_str.strip():
-        return ""
-
-    # 1 & 2: Clean tracking parameters and unwrap Bing redirect wrappers safely
-    cleaned = clean_tracking_params(url_str.strip())
-    if not cleaned:
-        return ""
-
-    try:
-        parsed = urllib.parse.urlparse(cleaned)
-    except Exception:
-        return ""
-
-    scheme = parsed.scheme.lower() if parsed.scheme else ""
-    if scheme not in ("http", "https"):
-        return ""
-
-    # Require valid non-empty hostname
-    hostname = parsed.hostname
-    if not hostname or not hostname.strip():
-        return ""
-
-    netloc = parsed.netloc.lower()
-
-    # Normalize default ports
-    if scheme == "http" and netloc.endswith(":80"):
-        netloc = netloc[:-3]
-    elif scheme == "https" and netloc.endswith(":443"):
-        netloc = netloc[:-4]
-
-    # Correction 2: Preserve meaningful trailing slashes in path
-    path = parsed.path
-
-    # Deterministically sort functional query parameters
-    query = ""
-    if parsed.query:
-        query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-        if query_pairs:
-            # Sort by param name, then value (case-sensitive)
-            sorted_pairs = sorted(query_pairs, key=lambda kv: (kv[0], kv[1]))
-            query = urllib.parse.urlencode(sorted_pairs, doseq=True)
-
-    # Fragment is intentionally discarded for article deduplication
-    canonical = urllib.parse.urlunparse((
-        scheme,
-        netloc,
-        path,
-        parsed.params,
-        query,
-        ""
-    ))
-    return canonical
 
 
 @dataclass
@@ -101,6 +29,7 @@ class StoredUrlRecord:
 
 class UrlRetrievalStatus(str, Enum):
     """Categorized status for Supabase URL snapshot retrieval."""
+    CANCELLED = "cancelled"
     COMPLETE = "complete"                       # All RLS-accessible records retrieved
     EMPTY = "empty"                             # Table is empty (0 accessible records)
     AUTH_ERROR = "auth_error"                   # HTTP 401 or 403 access denied
@@ -126,6 +55,10 @@ class UrlCheckerSnapshot:
         "It cannot guarantee absence of records hidden by Row-Level Security policies."
     )
     records_by_key: Dict[str, StoredUrlRecord] = field(default_factory=dict)
+    identity_index: IdentityIndex = field(default_factory=IdentityIndex)
+
+    def identity_matches(self, identity):
+        return self.identity_index.matches(identity)
 
     @property
     def is_verified_accessible(self) -> bool:
@@ -173,7 +106,7 @@ class SupabaseUrlChecker:
         self.page_size = max(1, page_size)
         self.max_pages = max(1, max_pages)
 
-    def fetch_accessible_snapshot(self) -> UrlCheckerSnapshot:
+    def fetch_accessible_snapshot(self, *, cancel_event=None) -> UrlCheckerSnapshot:
         """
         Streams all RLS-accessible article records from Supabase public.articles
         using keyset pagination (id > last_seen_id ordered by id.asc).
@@ -181,174 +114,63 @@ class SupabaseUrlChecker:
         Returns a UrlCheckerSnapshot containing the in-memory lookup set and diagnostic status.
         Never executes write operations (INSERT, UPDATE, DELETE).
         """
-        last_seen_id: Optional[int] = None
-        pages_fetched = 0
-        total_records_read = 0
-        null_or_empty_urls_skipped = 0
-        records_by_key: Dict[str, StoredUrlRecord] = {}
+        cursor = None
+        snapshot = UrlCheckerSnapshot(status=UrlRetrievalStatus.INCOMPLETE_PAGINATION)
+
+        def finish(status, message=None):
+            snapshot.status = status
+            snapshot.error_message = message
+            return snapshot
 
         while True:
-            # Defensive check against infinite pagination
-            if pages_fetched >= self.max_pages:
-                return UrlCheckerSnapshot(
-                    status=UrlRetrievalStatus.INCOMPLETE_PAGINATION,
-                    total_records_read=total_records_read,
-                    valid_urls_loaded=len(records_by_key),
-                    null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                    pages_fetched=pages_fetched,
-                    error_message=f"Pagination halted: Reached safety limit of {self.max_pages} pages ({total_records_read} records read).",
-                    records_by_key=records_by_key
-                )
-
-            params: Dict[str, str] = {
-                "select": "id,url",
-                "order": "id.asc",
-                "limit": str(self.page_size)
-            }
-            if last_seen_id is not None:
-                params["id"] = f"gt.{last_seen_id}"
-
+            if cancel_event is not None and cancel_event.is_set():
+                return finish(UrlRetrievalStatus.CANCELLED, "Supabase verification cancelled.")
+            params = {"select": "id,url,title,content_hash", "order": "id.asc", "limit": str(self.page_size)}
+            if cursor is not None:
+                params["id"] = f"gt.{cursor}"
             try:
-                status_code, data = self.client.get(self.TABLE_NAME, params=params)
+                status, rows = self.client.get(self.TABLE_NAME, params=params)
             except Exception as exc:
-                return UrlCheckerSnapshot(
-                    status=UrlRetrievalStatus.NETWORK_ERROR,
-                    total_records_read=total_records_read,
-                    valid_urls_loaded=len(records_by_key),
-                    null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                    pages_fetched=pages_fetched,
-                    error_message=f"Network exception communicating with Supabase: {exc}",
-                    records_by_key=records_by_key
-                )
+                return finish(UrlRetrievalStatus.NETWORK_ERROR,
+                              f"Network exception reading Supabase metadata ({type(exc).__name__}).")
+            if cancel_event is not None and cancel_event.is_set():
+                return finish(UrlRetrievalStatus.CANCELLED, "Supabase verification cancelled.")
+            if status in (401, 403):
+                return finish(UrlRetrievalStatus.AUTH_ERROR, f"Access denied for Supabase SELECT (HTTP {status}).")
+            if status != 200:
+                return finish(UrlRetrievalStatus.HTTP_ERROR, f"Supabase metadata read failed (HTTP {status}).")
+            if not isinstance(rows, list):
+                return finish(UrlRetrievalStatus.MALFORMED_RESPONSE, "Expected a list of article metadata rows.")
+            if not rows:
+                result = UrlRetrievalStatus.COMPLETE if snapshot.total_records_read else UrlRetrievalStatus.EMPTY
+                return finish(result)
+            if snapshot.pages_fetched >= self.max_pages:
+                return finish(UrlRetrievalStatus.INCOMPLETE_PAGINATION,
+                              f"Reached safety limit of {snapshot.pages_fetched} pages before an empty page.")
 
-            if status_code in (401, 403):
-                return UrlCheckerSnapshot(
-                    status=UrlRetrievalStatus.AUTH_ERROR,
-                    total_records_read=total_records_read,
-                    valid_urls_loaded=len(records_by_key),
-                    null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                    pages_fetched=pages_fetched,
-                    error_message=f"Access denied (HTTP {status_code}): Invalid client key or RLS policy restricts SELECT.",
-                    records_by_key=records_by_key
-                )
+            for row in rows:
+                fields = ("url", "title", "content_hash")
+                if not isinstance(row, dict) or type(row.get("id")) is not int:
+                    return finish(UrlRetrievalStatus.MALFORMED_RESPONSE, "Expected an integer article ID.")
+                for name in fields:
+                    if name not in row:
+                        return finish(UrlRetrievalStatus.MALFORMED_RESPONSE, f"Missing explicitly requested '{name}' field.")
+                    if row[name] is not None and not isinstance(row[name], str):
+                        return finish(UrlRetrievalStatus.MALFORMED_RESPONSE, f"Expected string or null for '{name}'.")
+                record_id = row["id"]
+                if cursor is not None and record_id <= cursor:
+                    return finish(UrlRetrievalStatus.INCOMPLETE_PAGINATION,
+                                  f"Article cursor failed to advance (ID {record_id}).")
 
-            if status_code != 200:
-                return UrlCheckerSnapshot(
-                    status=UrlRetrievalStatus.HTTP_ERROR,
-                    total_records_read=total_records_read,
-                    valid_urls_loaded=len(records_by_key),
-                    null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                    pages_fetched=pages_fetched,
-                    error_message=f"Supabase GET request failed with HTTP {status_code}: {data}",
-                    records_by_key=records_by_key
-                )
-
-            # Validate response payload structure
-            if not isinstance(data, list):
-                return UrlCheckerSnapshot(
-                    status=UrlRetrievalStatus.MALFORMED_RESPONSE,
-                    total_records_read=total_records_read,
-                    valid_urls_loaded=len(records_by_key),
-                    null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                    pages_fetched=pages_fetched,
-                    error_message=f"Malformed API response: Expected JSON list, received {type(data).__name__}.",
-                    records_by_key=records_by_key
-                )
-
-            # End of table reached
-            if len(data) == 0:
-                final_status = UrlRetrievalStatus.EMPTY if pages_fetched == 0 else UrlRetrievalStatus.COMPLETE
-                return UrlCheckerSnapshot(
-                    status=final_status,
-                    total_records_read=total_records_read,
-                    valid_urls_loaded=len(records_by_key),
-                    null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                    pages_fetched=pages_fetched,
-                    records_by_key=records_by_key
-                )
-
-            # Process records in current batch
-            for item in data:
-                if not isinstance(item, dict) or "id" not in item:
-                    return UrlCheckerSnapshot(
-                        status=UrlRetrievalStatus.MALFORMED_RESPONSE,
-                        total_records_read=total_records_read,
-                        valid_urls_loaded=len(records_by_key),
-                        null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                        pages_fetched=pages_fetched,
-                        error_message="Malformed API record: Expected dict containing 'id' field.",
-                        records_by_key=records_by_key
-                    )
-
-                # Strengthened check: 'url' field must be present because it was explicitly requested
-                if "url" not in item:
-                    return UrlCheckerSnapshot(
-                        status=UrlRetrievalStatus.MALFORMED_RESPONSE,
-                        total_records_read=total_records_read,
-                        valid_urls_loaded=len(records_by_key),
-                        null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                        pages_fetched=pages_fetched,
-                        error_message="Malformed API record: Missing explicitly requested 'url' field.",
-                        records_by_key=records_by_key
-                    )
-
-                try:
-                    record_id = int(item["id"])
-                except (ValueError, TypeError):
-                    return UrlCheckerSnapshot(
-                        status=UrlRetrievalStatus.MALFORMED_RESPONSE,
-                        total_records_read=total_records_read,
-                        valid_urls_loaded=len(records_by_key),
-                        null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                        pages_fetched=pages_fetched,
-                        error_message=f"Malformed record 'id': Cannot parse {item.get('id')} as integer.",
-                        records_by_key=records_by_key
-                    )
-
-                # Cursor advancement safety check
-                if last_seen_id is not None and record_id <= last_seen_id:
-                    return UrlCheckerSnapshot(
-                        status=UrlRetrievalStatus.INCOMPLETE_PAGINATION,
-                        total_records_read=total_records_read,
-                        valid_urls_loaded=len(records_by_key),
-                        null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                        pages_fetched=pages_fetched,
-                        error_message=f"Pagination cursor failed to advance (id {record_id} <= last_seen_id {last_seen_id}).",
-                        records_by_key=records_by_key
-                    )
-
-                raw_url = item["url"]
-                # Strengthened check: url must be string or None
-                if raw_url is not None and not isinstance(raw_url, str):
-                    return UrlCheckerSnapshot(
-                        status=UrlRetrievalStatus.MALFORMED_RESPONSE,
-                        total_records_read=total_records_read,
-                        valid_urls_loaded=len(records_by_key),
-                        null_or_empty_urls_skipped=null_or_empty_urls_skipped,
-                        pages_fetched=pages_fetched,
-                        error_message=f"Malformed API record: Expected string or null for 'url', received {type(raw_url).__name__}.",
-                        records_by_key=records_by_key
-                    )
-
-                last_seen_id = record_id
-                total_records_read += 1
-
-                if raw_url is None or not raw_url.strip():
-                    null_or_empty_urls_skipped += 1
-                    continue
-
-                canon_key = canonicalize_url_key(raw_url)
-                if not canon_key:
-                    null_or_empty_urls_skipped += 1
-                    continue
-
-                # Store first occurrence to preserve lowest id / provenance
-                if canon_key not in records_by_key:
-                    records_by_key[canon_key] = StoredUrlRecord(
-                        id=record_id,
-                        original_url=raw_url.strip(),
-                        normalized_key=canon_key
-                    )
-
-            pages_fetched += 1
-
+                cursor = record_id
+                snapshot.total_records_read += 1
+                url = (row["url"] or "").strip()
+                snapshot.identity_index.add(IdentityRecord(
+                    ArticleIdentity.from_url(url), record_id, row["title"], row["content_hash"]))
+                key = canonicalize_url_key(url)
+                if key:
+                    snapshot.records_by_key.setdefault(key, StoredUrlRecord(record_id, url, key))
+                    snapshot.valid_urls_loaded = len(snapshot.records_by_key)
+                else:
+                    snapshot.null_or_empty_urls_skipped += 1
+            snapshot.pages_fetched += 1

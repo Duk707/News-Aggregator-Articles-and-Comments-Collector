@@ -18,7 +18,7 @@ with open(browsers_json_path, 'r', encoding='utf-8') as f:
 
 expected_folders = set()
 for b in browsers_config.get('browsers', []):
-    if b.get('installByDefault', False):
+    if b.get('name') in {'chromium', 'chromium-headless-shell', 'ffmpeg'}:
         name = b.get('name')
         rev = b.get('revision')
         if name and rev:
@@ -26,7 +26,9 @@ for b in browsers_config.get('browsers', []):
             expected_folders.add(f"{name.replace('-', '_')}-{rev}")
 
 # Locate Playwright browser binaries on host build system
-user_ms_playwright = os.path.expanduser('~\\AppData\\Local\\ms-playwright')
+user_ms_playwright = os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or os.path.join(
+    os.environ['LOCALAPPDATA'], 'ms-playwright'
+)
 datas = []
 found_folders = set()
 

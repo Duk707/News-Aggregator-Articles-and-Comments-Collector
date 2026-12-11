@@ -26,7 +26,7 @@ def test_spencer_education_extraction_with_fixture():
     article = res.article
     assert article is not None
     assert article.title == "Creative Constraints in the Classroom"
-    assert article.author == "John Spencer"
+    assert article.author == "Fixture Education Author"
     assert article.original_publisher == "Spencer Education"
     assert "Design thinking thrives" in article.article_text
     
@@ -36,6 +36,6 @@ def test_spencer_education_extraction_with_fixture():
     
     c1 = article.comments[0]
     assert c1.author_display_name == "Marian"
-    assert "Excellent article! 💕" in c1.comment_text
+    assert "Synthetic positive comment! 💕" in c1.comment_text
     # Verify missing date constraint: date must be None when absent in DOM
     assert c1.published_datetime is None

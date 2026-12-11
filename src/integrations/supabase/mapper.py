@@ -1,5 +1,7 @@
 import hashlib
 from typing import List, Optional, Tuple, Dict, Any
+from src.collectors.identity import YAHOO, declared_article_platforms, platform_for_url
+from src.extraction.metadata import normalize_publication_datetime
 from src.models.article import Article
 from src.models.comment import Comment
 from src.integrations.supabase.models import (
@@ -54,10 +56,12 @@ class SupabaseMapper:
                   if article.original_publisher and article.original_publisher.strip() 
                   else article.platform)
         
-        is_yahoo = (article.platform == "Yahoo News" or article.source_adapter == "YahooAdapter")
-        is_msn = (article.platform == "MSN" or article.source_adapter == "MSNAdapter")
-
-        if is_yahoo or is_msn:
+        declared = declared_article_platforms(article)
+        platform = platform_for_url(article.requested_url)
+        active = platform is not None and declared == {platform}
+        if active:
+            source = "Yahoo" if platform == YAHOO else "MSN"
+        if declared or platform:
             # Preserves original requested article URL for Yahoo/MSN
             # without replacing with external original publisher's canonical URL.
             url = (article.requested_url.strip() 
@@ -70,7 +74,7 @@ class SupabaseMapper:
                    else (article.requested_url.strip() if article.requested_url else ""))
         
         content_hash = cls.compute_content_hash(article.article_text)
-        pub_date = cls.extract_date_str(article.publication_datetime or article.updated_datetime)
+        pub_date = cls.extract_date_str(normalize_publication_datetime(article.publication_datetime))
 
         return SupabaseArticleRow(
             id=staging_id,
@@ -86,7 +90,9 @@ class SupabaseMapper:
             processing_status=None,  # Intentionally nullable/unset
             processing_note=None,    # Intentionally nullable/unset
             processed_at=None,       # Intentionally nullable/unset
-            is_relevant=None         # DB default true
+            is_relevant=None,        # DB default true
+            keyword=article.input_provenance.keyword if article.input_provenance else article.keyword,
+            source_type="News" if active else article.source_type,
         )
 
     @classmethod

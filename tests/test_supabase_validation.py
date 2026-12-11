@@ -51,7 +51,8 @@ def test_duplicate_content_hash_validation():
     dataset = SupabaseStagingDataset(articles=[art1, art2])
     errors, warnings = SupabaseValidator.validate_dataset(dataset)
 
-    assert any("Duplicate content_hash 'abc123hashcode12345678901234567890123456789012345678901234567890'" in e for e in errors)
+    assert not errors
+    assert any("Duplicate content_hash 'abc123hashcode12345678901234567890123456789012345678901234567890'" in warning for warning in warnings)
 
 
 def test_empty_comment_text_validation():

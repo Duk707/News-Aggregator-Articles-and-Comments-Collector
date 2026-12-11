@@ -62,12 +62,14 @@ class SupabaseClient:
         """
         Constructs HTTP request headers required for Supabase REST API requests.
         """
-        bearer_token = self.auth_token if self.auth_token else self.config.supabase_anon_key
+        client_key = self.config.supabase_anon_key
+        bearer_token = self.auth_token or (None if client_key.startswith("sb_publishable_") else client_key)
         headers = {
-            "apikey": self.config.supabase_anon_key,
-            "Authorization": f"Bearer {bearer_token}",
+            "apikey": client_key,
             "Content-Type": "application/json"
         }
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
 
         prefer_parts = []
         if prefer_return:

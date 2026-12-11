@@ -10,7 +10,7 @@ class SupabaseArticleRow(BaseModel):
     id: int = Field(description="Temporary negative bigint staging ID (e.g. -1, -2)")
     title: Optional[str] = Field(default=None, description="Article headline/title")
     content: Optional[str] = Field(default=None, description="Cleaned main body text of the article")
-    source: Optional[str] = Field(default=None, description="Original publisher or platform fallback")
+    source: Optional[str] = Field(default=None, description="Normalized collection platform for Yahoo and MSN")
     created_at: Optional[str] = Field(default=None, description="Omitted upon insertion to use DB default now()")
     url: Optional[str] = Field(default=None, description="Canonical URL with requested URL fallback")
     author: Optional[str] = Field(default=None, description="Article author or publisher byline")
@@ -21,6 +21,8 @@ class SupabaseArticleRow(BaseModel):
     processing_note: Optional[str] = Field(default=None, description="Intentionally nullable/unset (AI pipeline reserved)")
     processed_at: Optional[str] = Field(default=None, description="Intentionally nullable/unset (AI pipeline reserved)")
     is_relevant: Optional[bool] = Field(default=None, description="Omitted upon insertion to use DB default true")
+    keyword: str | None = None
+    source_type: str | None = None
 
     model_config = {
         "populate_by_name": True,

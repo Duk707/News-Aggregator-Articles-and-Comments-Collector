@@ -33,7 +33,7 @@
           "type": "User",
           "item": {
             "id": "cid-user123",
-            "primaryName": "Sarah Jenkins"
+            "primaryName": "Fixture MSN Commenter A"
           }
         }
       ]
@@ -42,7 +42,7 @@
       "id": "msn_r1_reply",
       "contentId": "AA2cWGok_en-us",
       "parentId": "msn_c1_top",
-      "body": "Reply to Sarah's comment on robotics.",
+      "body": "Reply to the first fixture comment on robotics.",
       "createdTime": "2026-09-25T18:00:00Z",
       "updatedTime": "2026-09-25T18:00:00Z",
       "createdBy": "cid-user456",
@@ -63,7 +63,7 @@
           "type": "User",
           "item": {
             "id": "cid-user456",
-            "primaryName": "Tom Miller"
+            "primaryName": "Fixture MSN Commenter B"
           }
         }
       ]
@@ -87,7 +87,7 @@
           "type": "User",
           "item": {
             "id": "cid-user789",
-            "primaryName": "Elena Vance"
+            "primaryName": "Fixture MSN Commenter C"
           }
         }
       ]

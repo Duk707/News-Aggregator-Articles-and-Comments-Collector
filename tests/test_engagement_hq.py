@@ -68,7 +68,7 @@ class TestEngagementHQAdapter(unittest.TestCase):
         self.assertFalse(is_eligible_for_civic_fallback("http://192.168.1.50/projects/test"))
 
     def test_router_post_fetch_probe(self):
-        router = SourceRouter()
+        router = SourceRouter([self.adapter])
         # Fast path fails on custom domain
         routing_res, adapter = router.route("https://custom-city.gov/consultation/ai-policy")
         self.assertFalse(routing_res.supported)
@@ -81,8 +81,8 @@ class TestEngagementHQAdapter(unittest.TestCase):
         self.assertIsInstance(claimed_adapter, EngagementHQAdapter)
 
     def test_batch_collector_fallback_probe_single_fetch_html_reuse(self):
-        router = SourceRouter()
-        collector = BatchCollector(router=router)
+        router = SourceRouter([self.adapter])
+        collector = BatchCollector(router=router, allow_civic_fallback=True)
 
         # Mock BrowserManager to verify fetch_page is called EXACTLY ONCE
         mock_bm = MagicMock()
@@ -109,8 +109,8 @@ class TestEngagementHQAdapter(unittest.TestCase):
         self.assertEqual(res.comments_status, CommentStatus.AVAILABLE)
 
     def test_fallback_fetch_failure_status_mapping(self):
-        router = SourceRouter()
-        collector = BatchCollector(router=router)
+        router = SourceRouter([self.adapter])
+        collector = BatchCollector(router=router, allow_civic_fallback=True)
 
         mock_bm = MagicMock()
         mock_fetch_res = MagicMock()

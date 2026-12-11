@@ -1,8 +1,40 @@
 import json
+import re
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
+from src.utils.urls import clean_tracking_params
+
+
+def normalize_publication_datetime(value: Optional[str]) -> Optional[str]:
+    """Accept calendar-valid ISO dates/timestamps and Unix seconds or milliseconds."""
+    text = str(value).strip() if value is not None else ""
+    if re.fullmatch(r"\d{9,10}(?:\.\d+)?|\d{13}", text):
+        try:
+            epoch = float(text) / (1000 if len(text) == 13 and text.isdigit() else 1)
+            return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+        except (OverflowError, OSError, ValueError):
+            return None
+    if not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|[T ])", text):
+        return None
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return text
+
+
+_ARTICLE_TYPES = {
+    "Article", "NewsArticle", "AnalysisNewsArticle", "AskPublicNewsArticle", "BackgroundNewsArticle",
+    "OpinionNewsArticle", "ReportageNewsArticle", "ReviewNewsArticle", "BlogPosting", "TechArticle",
+    "LiveBlogPosting", "ScholarlyArticle", "SocialMediaPosting", "VideoObject",
+}
+
+
+def _same_document(left, right):
+    left_key = clean_tracking_params(left).partition("#")[0]
+    return bool(left_key and left_key == clean_tracking_params(right).partition("#")[0])
 
 
 class ExtractedMetadata(BaseModel):
@@ -21,6 +53,7 @@ class ExtractedMetadata(BaseModel):
     language: Optional[str] = Field(default=None, description="Language code")
     field_methods: Dict[str, str] = Field(default_factory=dict, description="Extraction strategy used for each field")
     extraction_summary: str = Field(default="None", description="Summary of extraction strategies applied")
+    diagnostic_notes: List[str] = Field(default_factory=list)
 
 
 class MetadataExtractor:
@@ -33,7 +66,7 @@ class MetadataExtractor:
     """
 
     @classmethod
-    def extract(cls, html: str, fallback_canonical_url: Optional[str] = None) -> ExtractedMetadata:
+    def extract(cls, html: str, fallback_canonical_url: Optional[str] = None, *, article_aware=False) -> ExtractedMetadata:
         """
         Parses HTML and extracts article metadata using ordered fallbacks.
 
@@ -62,7 +95,14 @@ class MetadataExtractor:
         # -------------------------------------------------------------
         # Fallback Level 1: JSON-LD (application/ld+json)
         # -------------------------------------------------------------
-        json_ld_data = cls._parse_json_ld(soup)
+        meta_scope = (soup.head or soup) if article_aware else soup
+        meta_data = cls._parse_meta_tags(meta_scope)
+        article_scope = None
+        if article_aware:
+            article_scope = cls._article_scope(soup)
+            json_ld_data, ranked_title = cls._article_evidence(soup, article_scope, meta_data, fallback_canonical_url)
+        else:
+            json_ld_data = cls._parse_json_ld(soup)
         if json_ld_data:
             if not title and json_ld_data.get("title"):
                 title = json_ld_data["title"]
@@ -95,8 +135,6 @@ class MetadataExtractor:
         # -------------------------------------------------------------
         # Fallback Level 2: OpenGraph & Standard Meta Tags
         # -------------------------------------------------------------
-        meta_data = cls._parse_meta_tags(soup)
-
         if not title and meta_data.get("title"):
             title = meta_data["title"]
             field_methods["title"] = "OpenGraph/Meta"
@@ -128,7 +166,9 @@ class MetadataExtractor:
         # -------------------------------------------------------------
         # Fallback Level 3: Semantic HTML
         # -------------------------------------------------------------
-        semantic_data = cls._parse_semantic_html(soup)
+        semantic_data = cls._parse_semantic_html(article_scope) if article_aware and article_scope else (
+            {} if article_aware else cls._parse_semantic_html(soup)
+        )
 
         if not title and semantic_data.get("title"):
             title = semantic_data["title"]
@@ -149,7 +189,7 @@ class MetadataExtractor:
         # -------------------------------------------------------------
         # Fallback Level 4: Yahoo-specific CSS Selectors
         # -------------------------------------------------------------
-        yahoo_data = cls._parse_yahoo_specific(soup)
+        yahoo_data = cls._parse_yahoo_specific(article_scope or soup) if not article_aware or article_scope else {}
 
         if not title and yahoo_data.get("title"):
             title = yahoo_data["title"]
@@ -173,8 +213,31 @@ class MetadataExtractor:
             field_methods["canonical_url"] = "Navigation Redirect"
 
         # Normalize epoch timestamps
-        publication_datetime = cls._normalize_datetime(publication_datetime)
-        updated_datetime = cls._normalize_datetime(updated_datetime)
+        notes = []
+        if article_aware:
+            title, title_method = ranked_title
+            field_methods.pop("title", None)
+            if title_method:
+                field_methods["title"] = title_method
+            else:
+                notes.append("Article headline could not be verified.")
+            if publication_datetime and not normalize_publication_datetime(publication_datetime):
+                notes.append("Invalid publication timestamp on the article page.")
+            # Reconsider lower-priority article-scoped candidates if a date is invalid.
+            for values, method in ((json_ld_data, "JSON-LD"), (meta_data, "OpenGraph/Meta"),
+                                   (semantic_data, "Semantic HTML"), (yahoo_data, "Yahoo Selector")):
+                normalized = normalize_publication_datetime(values.get("publication_datetime"))
+                if normalized:
+                    publication_datetime = normalized
+                    field_methods["publication_datetime"] = method
+                    break
+            else:
+                publication_datetime = None
+                field_methods.pop("publication_datetime", None)
+        else:
+            publication_datetime = cls._normalize_datetime(publication_datetime)
+        updated_datetime = (normalize_publication_datetime(updated_datetime) if article_aware
+                            else cls._normalize_datetime(updated_datetime))
 
         # Normalize original publisher attribution and clean author byline
         author, original_publisher = cls._normalize_publisher(original_publisher, author, canonical_url)
@@ -192,8 +255,106 @@ class MetadataExtractor:
             canonical_url=canonical_url.strip() if canonical_url else None,
             language=language.strip() if language else None,
             field_methods=field_methods,
-            extraction_summary=summary
+            extraction_summary=summary,
+            diagnostic_notes=notes,
         )
+
+    @staticmethod
+    def _inside_page_chrome(node):
+        return bool(node.find_parent(("aside", "nav", "footer"))) or any(
+            re.search(r"related|recommend|carousel", " ".join(parent.get("class", [])), re.I)
+            for parent in (node, *node.parents)
+        )
+
+    @classmethod
+    def _article_scope(cls, soup):
+        hydrated = soup.select("article.msn-hydrated-body")
+        if len(hydrated) == 1:
+            return hydrated[0]
+        articles = [node for node in soup.select("article")
+                    if not node.find_parent("article") and not cls._inside_page_chrome(node)]
+        if len(articles) == 1:
+            return articles[0]
+        main = soup.select("main")
+        if not articles and len(main) == 1 and any(
+            len(node.get_text(" ", strip=True)) > 20 and not cls._inside_page_chrome(node)
+            for node in main[0].find_all("p")
+        ):
+            return main[0]
+        return None
+
+    @classmethod
+    def _article_evidence(cls, soup, scope, meta, requested_url):
+        entities = list(cls._json_ld_entities(soup))
+        head = soup.head or soup
+
+        def value(key):
+            tag = head.find("meta", attrs={"property": key}) or head.find("meta", attrs={"name": key})
+            return str(tag.get("content", "")).strip() if tag else ""
+
+        def types(entity):
+            raw = entity.get("@type", [])
+            return {kind.rsplit("/", 1)[-1] for kind in (raw if isinstance(raw, list) else [raw]) if isinstance(kind, str)}
+
+        def normalized(text):
+            return re.sub(r"[\W_]+", "", text.casefold()) if isinstance(text, str) else ""
+
+        labels = {normalized(value("og:site_name")), normalized(meta.get("original_publisher")),
+                  "yahootech", "yahoonews", "yahoofinance", "msn", "microsoftstart", ""}
+        labels.update(normalized(entity.get("name")) for entity in entities
+                      if types(entity).intersection({"WebSite", "Organization", "NewsMediaOrganization"}))
+
+        headings = []
+        if scope:
+            headings = [tag.get_text(" ", strip=True) for tag in scope.select("h1, .caas-title, [itemprop=headline]")
+                        if not cls._inside_page_chrome(tag) and not tag.has_attr("hidden")]
+        headings = {text for text in headings if normalized(text) not in labels}
+        heading = next(iter(headings)) if len(headings) == 1 else None
+        og_title, twitter_title = value("og:title"), value("twitter:title")
+        article_entities = [entity for entity in entities if types(entity).intersection(_ARTICLE_TYPES)]
+
+        def links(entity):
+            values = (entity.get("url"), entity.get("mainEntityOfPage"), entity.get("@id"))
+            return [item.get("@id") if isinstance(item, dict) else item for item in values if item]
+
+        exact = [entity for entity in article_entities if any(_same_document(link, requested_url) for link in links(entity))]
+        corroborated = [entity for entity in article_entities if heading and
+                        normalized(entity.get("headline") or entity.get("name")) == normalized(heading)]
+        if len(exact) == 1:
+            selected = exact[0]
+        elif not exact and len(corroborated) == 1:
+            selected = corroborated[0]
+        elif not exact and len(article_entities) == 1:
+            entity = article_entities[0]
+            # A lone entity may omit its URL or use the document's publisher canonical.
+            selected = entity if not links(entity) or any(_same_document(link, meta.get("canonical_url"))
+                                                         for link in links(entity)) else None
+        else:
+            selected = None
+
+        json_ld = cls._parse_json_ld(soup, entities=[selected] if selected else [])
+        if selected and normalized(selected.get("headline")) not in labels:
+            return json_ld, (selected["headline"].strip(), "Article JSON-LD")
+        if heading:
+            return json_ld, (heading, "Article Heading")
+        og_url = value("og:url") or meta.get("canonical_url")
+        og_identity_matches = _same_document(og_url, requested_url)
+        social_agreement = normalized(og_title) == normalized(twitter_title) and bool(og_title)
+        document_title = soup.title.get_text(strip=True) if soup.title else ""
+        page_agreement = normalized(og_title) == normalized(document_title) and bool(og_title)
+        article_type = value("og:type").lower() in ("article", "newsarticle")
+        compatible = not value("og:url") or not requested_url or og_identity_matches
+        article_date = normalize_publication_datetime(meta.get("publication_datetime"))
+        if (compatible and (article_type or article_date)) or (og_identity_matches and (social_agreement or page_agreement)):
+            for text in (og_title, twitter_title):
+                if normalized(text) not in labels:
+                    return json_ld, (text, "OpenGraph/Meta")
+        if selected and normalized(document_title) not in labels and (
+            normalized(document_title) == normalized(selected.get("name"))
+            or normalized(document_title) in {normalized(og_title), normalized(twitter_title)}
+        ):
+            return json_ld, (document_title, "Corroborated Document Title")
+        return json_ld, (None, None)
 
     @classmethod
     def _normalize_datetime(cls, val: Optional[str]) -> Optional[str]:
@@ -247,35 +408,38 @@ class MetadataExtractor:
         return cleaned_author, publisher
 
     @classmethod
-    def _parse_json_ld(cls, soup: BeautifulSoup) -> Dict[str, Any]:
-        """Extracts metadata fields from application/ld+json script tags."""
-        result: Dict[str, Any] = {}
-        scripts = soup.find_all("script", type="application/ld+json")
+    def _json_ld_entities(cls, soup, *, nested=True):
+        def objects(data):
+            if isinstance(data, list):
+                for item in data:
+                    yield from objects(item)
+            elif isinstance(data, dict):
+                yield data
+                for key in ("@graph", "mainEntity"):
+                    if key in data:
+                        yield from objects(data[key])
 
-        for script in scripts:
+        for script in soup.find_all("script", type="application/ld+json"):
             if not script.string:
                 continue
             try:
                 data = json.loads(script.string)
             except Exception:
                 continue
-
-            # Standardize object list
-            items = []
-            if isinstance(data, dict):
-                if "@graph" in data and isinstance(data["@graph"], list):
-                    items = data["@graph"]
-                else:
-                    items = [data]
+            if nested:
+                yield from objects(data)
+            elif isinstance(data, dict):
+                yield from data.get("@graph", [data]) if isinstance(data.get("@graph"), list) else (data,)
             elif isinstance(data, list):
-                items = data
+                yield from data
 
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-
-                item_type = str(item.get("@type", ""))
-
+    @classmethod
+    def _parse_json_ld(cls, soup: BeautifulSoup, *, entities=None) -> Dict[str, Any]:
+        """Extract metadata from JSON-LD entities selected for this document."""
+        result: Dict[str, Any] = {}
+        # All fields come from the selected article when article-aware selection is enabled.
+        for item in cls._json_ld_entities(soup, nested=False) if entities is None else entities:
+            if isinstance(item, dict):
                 # Title
                 if not result.get("title"):
                     if item.get("headline"):

@@ -26,7 +26,7 @@
               "author": {
                 "profile": {
                   "nickname": "Alice",
-                  "handle": "alice123"
+                  "handle": "fixture_yahoo_a"
                 },
                 "totalCommentCount": 42
               },
@@ -56,7 +56,7 @@
               "author": {
                 "profile": {
                   "nickname": "Bob",
-                  "handle": "bob456"
+                  "handle": "fixture_yahoo_b"
                 },
                 "totalCommentCount": 10
               },

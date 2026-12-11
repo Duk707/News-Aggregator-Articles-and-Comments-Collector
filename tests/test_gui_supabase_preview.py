@@ -58,11 +58,14 @@ class TestSupabasePreviewFormatters(unittest.TestCase):
             processing_status=None,
             processing_note=None,
             processed_at=None,
-            is_relevant=True
+            is_relevant=True,
+            keyword="AI AND Education",
+            source_type="News",
         )
 
         formatted = format_supabase_article_tree_row(row)
-        self.assertEqual(len(formatted), 14)
+        self.assertEqual(len(formatted), 16)
+        self.assertEqual(formatted[-2:], ("AI AND Education", "News"))
         self.assertEqual(formatted[0], "-1")  # id
         self.assertTrue(formatted[1].endswith("..."))  # truncated title
         self.assertEqual(formatted[3], "Yahoo News")  # source

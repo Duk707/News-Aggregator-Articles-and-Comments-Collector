@@ -51,17 +51,24 @@ This research prototype supports an engineering design project focusing on **AI 
 
 The standalone executable package (`NewsArticleCollector.exe`, ~334 MB) bundles a Python runtime and Playwright Chromium browser binaries (both standard Chromium and Chromium Headless Shell). No Python installation, Git commands, or separate Playwright setup is required to run the packaged application.
 
-- **Local Working Build**: The locally verified executable is located at `dist-new/NewsArticleCollector.exe`.
 - **GitHub Releases (When Published)**: When an official release asset is published to the repository's GitHub Releases section, users can download `NewsArticleCollector.exe` directly without compiling from source.
 
 #### Running the Executable
-1. Locate `NewsArticleCollector.exe` (either in `dist-new/` from a local build or from a published GitHub Release).
+1. Locate `NewsArticleCollector.exe` and its accompanying `SHA256SUMS.txt`.
 2. Place `NewsArticleCollector.exe` in any normal writable folder on your computer.
 3. Double-click `NewsArticleCollector.exe` to launch the application.
 
 > **Note on File Outputs**: The standalone executable creates and manages its `data/` directories (`data/output/` and `data/diagnostics/`) relative to the folder where `NewsArticleCollector.exe` is placed.
 >
-> **Note on Windows SmartScreen**: If Windows displays an *"Unknown Publisher"* or *"Windows protected your PC"* prompt upon launch, click **"More info"** and select **"Run anyway"**. This prompt appears because prototype research binaries are not signed with a commercial certificate.
+> The executable is unsigned. Windows SmartScreen may show an unknown publisher. Verify the source of the download and compare `Get-FileHash ./NewsArticleCollector.exe -Algorithm SHA256` with `SHA256SUMS.txt` before running the file.
+
+### Security and privacy limitations
+
+This build is an academic research prototype. Chromium runs with its sandbox disabled and accepts invalid HTTPS certificates. The Supabase client can accept HTTP connections and follow redirects. The legacy JWT key filter can accept elevated keys, and server errors may expose submitted details. Keep Supabase disabled for general evaluation. If you use it in a controlled test, supply your own publishable or legacy anon key and verify the destination's permissions and Row Level Security policies.
+
+Discovery sends the entered query or derived keywords to Bing. Collected records and diagnostics are stored locally. See [the user guide](USER_GUIDE.md) for collection and export details.
+
+Browser subprocesses inherit the launch environment. CSV exports preserve collected text, including values that spreadsheet software may interpret as formulas. Import those columns as text when viewing raw exports.
 
 ---
 
@@ -92,13 +99,15 @@ python main.py
 
 ## Outputs Overview
 
-Standard collection runs automatically generate datasets in `data/output/`:
+Successful collection runs save datasets under `data/output/runs/<UTC timestamp>-<run ID>/`. **Open Output Folder** opens the latest saved run. The local `data/output/collection_history.json` index points to saved exports and records comment completeness and observed database status.
 
 - **`articles.json`**: Complete nested dataset containing articles, metadata, comment status metrics, and nested comment trees.
 - **`articles.csv`**: Tabular dataset containing article metadata, URLs, publication dates, and summary metrics.
-- **`comments.csv`**: Tabular dataset containing individual comments and replies, linked to parent articles via `article_url`.
+- **`comments.csv`**: Tabular dataset containing individual comments and replies, linked to parent articles via `article_id`.
 
-*Supabase Staging & Export*: The application provides dedicated GUI tabs (Tabs 4 & 5) and the **"Export Supabase CSVs..."** button, enabling previewing and custom-folder export of `articles_supabase.csv` and `comments_supabase.csv` using temporary staging IDs. The **"Upload to Supabase..."** button enables pre-upload dry run checks and direct authenticated upload.
+*Supabase Staging & Export*. The staging tabs and **Export Supabase CSVs...** use the current run's research dataset. **Upload to Supabase...** provides a read-only preflight covering RLS-visible records and an export of eligible inserts. A publishable key can be used on its own when the configured database role has the necessary permissions.
+
+Discovery provenance stays with each imported article. Its Include Keywords become the Supabase keyword with the selected AND or OR operator. Manual and file-loaded URLs have a blank keyword unless you assign one. Supabase stores the normalized source `Yahoo` or `MSN` and source type `News`. Standard research exports retain the original publisher.
 
 ---
 
@@ -108,46 +117,21 @@ For detailed operational instructions, architectural specifications, and project
 
 - 📖 **[User Guide](USER_GUIDE.md)**: Comprehensive manual covering GUI navigation, Candidate Discovery parameters, export options, and troubleshooting.
 - 🛠️ **[Developer Guide](DEVELOPER.md)**: In-depth technical documentation covering system architecture, adapter design, API specifications, PyInstaller build instructions, and testing.
-- 📋 **[Agent Rules](AGENTS.md)**: Engineering governance, source scope boundaries, modular collection principles, and two-gate approval workflows.
-- 🗄️ **[Archived Project Plan](docs/archive/PLAN.md)**: Historical architectural specification and initial development plan (Steps 1–26).
-- 🗄️ **[Archived Build Steps](docs/archive/BUILD_STEPS.md)**: Historical step-by-step implementation and verification log (Steps 1–31).
 
 ---
 
 ## Repository Structure
 
 ```text
-.
-├── src/                       # Application source code
-│   ├── browser/               # Browser automation manager (Playwright)
-│   ├── collectors/            # SourceRouter, base adapter, Yahoo, MSN, and extension adapters
-│   ├── discovery/             # Candidate Discovery engine (Bing News RSS parser & Legistar API)
-│   ├── export/                # JSON and CSV export generators
-│   ├── extraction/            # Article text, comment, metadata, and WordPress extractors
-│   ├── gui/                   # Desktop graphical user interface (Tkinter / TTK)
-│   ├── integrations/          # External integrations (Supabase compatibility & staging layer)
-│   │   └── supabase/          # Supabase models, mapper, validator, client, and uploader
-│   ├── models/                # Dataclass models (Article, Comment, CandidateArticle, etc.)
-│   └── utils/                 # URL validation and helper functions
-├── tests/                     # Automated unit and integration test suite (with fixtures)
-├── docs/                      # Project documentation archives
-│   └── archive/               # Historical specifications and step-by-step implementation logs
-│       ├── PLAN.md            # Archived prototype design plan (Steps 1–26)
-│       └── BUILD_STEPS.md     # Archived historical implementation log (Steps 1–31)
-├── data/                      # Data folder templates (.gitkeep files)
-│   ├── input/                 # Input URL batch file directory
-│   ├── output/                # Exported JSON and CSV datasets directory
-│   └── diagnostics/           # Extraction diagnostics and HTML snapshots directory
-├── main.py                    # Application launch entry point
-├── NewsArticleCollector.spec  # PyInstaller packaging configuration
-├── requirements.txt           # Python dependency requirements
-├── pytest.ini                 # Pytest test suite configuration
-├── .gitignore                 # Git ignore rules for environments, outputs, and scratch files
-├── README.md                  # Project overview and quick start (this file)
-├── USER_GUIDE.md              # End-user manual and operational guide
-├── DEVELOPER.md               # Technical architecture and developer documentation
-└── AGENTS.md                  # Engineering governance rules and approval gates
+main.py                Desktop launcher
+src/                   Collector, GUI, exports, and integrations
+tests/                 Regression tests and fixtures
+NewsArticleCollector.spec  Windows packaging configuration
+requirements.txt       Python dependencies
+pytest.ini             Test configuration
 ```
+
+The application creates its local `data/` folders as needed. See [v1.2.0 release notes](RELEASE_NOTES.md) for the changes in this version.
 
 ---
 

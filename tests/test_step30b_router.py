@@ -5,8 +5,13 @@ import pytest
 from src.collectors.router import SourceRouter
 
 
+from src.collectors.cult_of_pedagogy import CultOfPedagogyAdapter
+from src.collectors.spencer_education import SpencerEducationAdapter
+from src.collectors.wonkhe import WonkheAdapter
+
+
 def test_source_router_step30b_domains():
-    router = SourceRouter()
+    router = SourceRouter([CultOfPedagogyAdapter(), SpencerEducationAdapter(), WonkheAdapter()])
 
     # 1. Cult of Pedagogy
     res, adapter = router.route("https://www.cultofpedagogy.com/chatgpt-example-machine/")

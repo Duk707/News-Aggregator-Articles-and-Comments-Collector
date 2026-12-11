@@ -55,7 +55,7 @@ class YahooAdapter(BaseAdapter):
         Returns:
             ExtractedMetadata: Extracted title, author, dates, publisher, canonical URL, and language.
         """
-        return MetadataExtractor.extract(html, fallback_canonical_url=fallback_url)
+        return MetadataExtractor.extract(html, fallback_canonical_url=fallback_url, article_aware=True)
 
     def extract_article_body(self, html: str) -> ExtractedArticleText:
         """
