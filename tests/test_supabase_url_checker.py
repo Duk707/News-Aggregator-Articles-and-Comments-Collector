@@ -142,7 +142,7 @@ def test_non_string_non_null_url_returns_malformed_response():
     """Verify non-string and non-null url value causes MALFORMED_RESPONSE."""
     mock_client = MagicMock(spec=SupabaseClient)
     mock_client.get.return_value = (200, [
-        {"id": 1, "url": 12345}  # Integer instead of string
+        {"id": 1, "title": None, "content_hash": None, "url": 12345}  # Integer instead of string
     ])
 
     checker = SupabaseUrlChecker(client=mock_client)
@@ -156,7 +156,7 @@ def test_non_string_non_null_url_returns_malformed_response():
 def test_malformed_response_on_later_page_not_treated_as_complete():
     """Verify error on page 2 aborts and is NOT treated as complete even if page 1 succeeded."""
     mock_client = MagicMock(spec=SupabaseClient)
-    page_1 = [{"id": i, "url": f"https://news.yahoo.com/story-{i}"} for i in range(1, 11)]
+    page_1 = [{"id": i, "title": None, "content_hash": None, "url": f"https://news.yahoo.com/story-{i}"} for i in range(1, 11)]
     page_2_bad = [{"id": 11}]  # Missing 'url' field
 
     mock_client.get.side_effect = [
@@ -198,8 +198,8 @@ def test_single_page_url_retrieval():
     mock_client = MagicMock(spec=SupabaseClient)
     mock_client.get.side_effect = [
         (200, [
-            {"id": 10, "url": "https://news.yahoo.com/story-1.html"},
-            {"id": 20, "url": "https://www.msn.com/story-2/"}
+            {"id": 10, "title": None, "content_hash": None, "url": "https://news.yahoo.com/story-1.html"},
+            {"id": 20, "title": None, "content_hash": None, "url": "https://www.msn.com/story-2/"}
         ]),
         (200, [])
     ]
@@ -232,8 +232,8 @@ def test_multiple_pages_over_1000_records():
     """Multiple pages containing more than 1,000 records using keyset pagination."""
     mock_client = MagicMock(spec=SupabaseClient)
 
-    page_1 = [{"id": i, "url": f"https://news.yahoo.com/story-{i}.html"} for i in range(1, 1001)]
-    page_2 = [{"id": i, "url": f"https://www.msn.com/story-{i}.html"} for i in range(1001, 1501)]
+    page_1 = [{"id": i, "title": None, "content_hash": None, "url": f"https://news.yahoo.com/story-{i}.html"} for i in range(1, 1001)]
+    page_2 = [{"id": i, "title": None, "content_hash": None, "url": f"https://www.msn.com/story-{i}.html"} for i in range(1001, 1501)]
     page_3 = []
 
     mock_client.get.side_effect = [
@@ -268,7 +268,7 @@ def test_multiple_pages_over_1000_records():
 def test_exact_page_size_boundary():
     """Exact page-size boundaries (e.g. exactly 1,000 records)."""
     mock_client = MagicMock(spec=SupabaseClient)
-    page_1 = [{"id": i, "url": f"https://news.yahoo.com/story-{i}.html"} for i in range(1, 1001)]
+    page_1 = [{"id": i, "title": None, "content_hash": None, "url": f"https://news.yahoo.com/story-{i}.html"} for i in range(1, 1001)]
     page_2 = []
 
     mock_client.get.side_effect = [
@@ -293,9 +293,9 @@ def test_server_side_page_size_limits_shortened_responses():
     """
     mock_client = MagicMock(spec=SupabaseClient)
 
-    p1 = [{"id": i, "url": f"https://news.yahoo.com/art-{i}.html"} for i in range(1, 51)]
-    p2 = [{"id": i, "url": f"https://news.yahoo.com/art-{i}.html"} for i in range(51, 101)]
-    p3 = [{"id": i, "url": f"https://news.yahoo.com/art-{i}.html"} for i in range(101, 126)]
+    p1 = [{"id": i, "title": None, "content_hash": None, "url": f"https://news.yahoo.com/art-{i}.html"} for i in range(1, 51)]
+    p2 = [{"id": i, "title": None, "content_hash": None, "url": f"https://news.yahoo.com/art-{i}.html"} for i in range(51, 101)]
+    p3 = [{"id": i, "title": None, "content_hash": None, "url": f"https://news.yahoo.com/art-{i}.html"} for i in range(101, 126)]
     p4 = []
 
     mock_client.get.side_effect = [
@@ -321,12 +321,12 @@ def test_null_and_empty_url_fields_skipped():
     mock_client = MagicMock(spec=SupabaseClient)
     mock_client.get.side_effect = [
         (200, [
-            {"id": 1, "url": None},
-            {"id": 2, "url": ""},
-            {"id": 3, "url": "   "},
-            {"id": 4, "url": "not a url"},
-            {"id": 5, "url": "https://news.yahoo.com/valid-story.html"},
-            {"id": 6, "url": "https://"}
+            {"id": 1, "title": None, "content_hash": None, "url": None},
+            {"id": 2, "title": None, "content_hash": None, "url": ""},
+            {"id": 3, "title": None, "content_hash": None, "url": "   "},
+            {"id": 4, "title": None, "content_hash": None, "url": "not a url"},
+            {"id": 5, "title": None, "content_hash": None, "url": "https://news.yahoo.com/valid-story.html"},
+            {"id": 6, "title": None, "content_hash": None, "url": "https://"}
         ]),
         (200, [])
     ]
@@ -388,8 +388,8 @@ def test_incomplete_pagination_and_non_advancing_cursor():
 
     # Non-advancing cursor (server returns duplicate or smaller ID)
     mock_client.get.side_effect = [
-        (200, [{"id": 10, "url": "https://news.yahoo.com/story-10.html"}]),
-        (200, [{"id": 10, "url": "https://news.yahoo.com/story-10-duplicate.html"}])
+        (200, [{"id": 10, "title": None, "content_hash": None, "url": "https://news.yahoo.com/story-10.html"}]),
+        (200, [{"id": 10, "title": None, "content_hash": None, "url": "https://news.yahoo.com/story-10-duplicate.html"}])
     ]
     checker = SupabaseUrlChecker(client=mock_client, page_size=10)
     snap_cursor = checker.fetch_accessible_snapshot()
@@ -399,9 +399,9 @@ def test_incomplete_pagination_and_non_advancing_cursor():
 
     # Safety limit exceeded (max_pages reached)
     mock_client.get.side_effect = [
-        (200, [{"id": 1, "url": "https://news.yahoo.com/1"}]),
-        (200, [{"id": 2, "url": "https://news.yahoo.com/2"}]),
-        (200, [{"id": 3, "url": "https://news.yahoo.com/3"}])
+        (200, [{"id": 1, "title": None, "content_hash": None, "url": "https://news.yahoo.com/1"}]),
+        (200, [{"id": 2, "title": None, "content_hash": None, "url": "https://news.yahoo.com/2"}]),
+        (200, [{"id": 3, "title": None, "content_hash": None, "url": "https://news.yahoo.com/3"}])
     ]
     checker_limit = SupabaseUrlChecker(client=mock_client, page_size=1, max_pages=2)
     snap_limit = checker_limit.fetch_accessible_snapshot()
@@ -422,7 +422,7 @@ def test_zero_write_operations_performed():
     assert mock_client.get.call_count == 1
     call_args = mock_client.get.call_args
     assert call_args[0][0] == "articles"
-    assert call_args[1]["params"]["select"] == "id,url"
+    assert call_args[1]["params"]["select"] == "id,url,title,content_hash"
 
     # Assert write methods were never called
     if hasattr(mock_client, "post"):

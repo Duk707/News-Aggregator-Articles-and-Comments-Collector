@@ -26,7 +26,7 @@ def test_cult_of_pedagogy_extraction_with_fixture():
     article = res.article
     assert article is not None
     assert article.title == "How to Use ChatGPT as an Example Machine"
-    assert article.author == "Jennifer Gonzalez"
+    assert article.author == "Fixture Teaching Author"
     assert article.original_publisher == "Cult of Pedagogy"
     assert "ChatGPT can be used by teachers" in article.article_text
     
@@ -36,14 +36,14 @@ def test_cult_of_pedagogy_extraction_with_fixture():
     
     # Check parent comment
     c1 = article.comments[0]
-    assert c1.author_display_name == "Mike Szczepanik"
-    assert "I love the examples" in c1.comment_text
+    assert c1.author_display_name == "Fixture Teaching Commenter"
+    assert "This fixture discusses teaching examples" in c1.comment_text
     assert c1.depth == 0
     assert c1.reply_count == 1
     
     # Check nested reply comment
     c2 = article.comments[1]
-    assert c2.author_display_name == "Jennifer Gonzalez"
-    assert "That is such a great use case" in c2.comment_text
+    assert c2.author_display_name == "Fixture Teaching Author"
+    assert "This fixture reply discusses an example use case" in c2.comment_text
     assert c2.depth == 1
     assert c2.parent_comment_id == c1.comment_id

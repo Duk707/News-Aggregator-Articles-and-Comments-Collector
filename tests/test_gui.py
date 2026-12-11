@@ -354,9 +354,9 @@ def test_gui_worker_task_export_integration(tmp_path, monkeypatch):
     while not app.queue.empty():
         messages.append(app.queue.get_nowait())
 
-    assert len(messages) == 1
-    assert messages[0][0] == "COMPLETE"
-    _, results, summary, output_files = messages[0][:4]
+    assert any(message[0] == "STATUS" and "preflight" in message[1] for message in messages)
+    completed, = [message for message in messages if message[0] == "COMPLETE"]
+    _, results, summary, output_files = completed[:4]
 
     assert os.path.exists(output_files["json"])
     assert os.path.exists(output_files["articles_csv"])
@@ -1456,7 +1456,7 @@ def test_gui_discovery_dialog_legacy_mode_toggle():
     assert dialog.ent_max.get() == "20"
     assert str(dialog.ent_target_yahoo.cget("state")) == "disabled"
     assert str(dialog.ent_target_msn.cget("state")) == "disabled"
-    assert str(dialog.chk_supabase.cget("state")) == "disabled"
+    assert str(dialog.chk_supabase.cget("state")) == "normal"
     assert "Legacy discovery mode" in dialog.lbl_mode_desc.cget("text")
 
     # 3. Deactivate legacy mode: field disabled, value remains "20"
@@ -1547,7 +1547,7 @@ def test_gui_discovery_dialog_treeview_db_status_column():
 
     dialog._on_import_clicked()
     assert len(imported_urls) == 1
-    assert imported_urls[0] == "https://news.yahoo.com/verified-story.html"
+    assert imported_urls[0].url == "https://news.yahoo.com/verified-story.html"
 
     root.destroy()
 

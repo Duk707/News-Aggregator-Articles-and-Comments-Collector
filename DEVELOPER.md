@@ -201,13 +201,21 @@ target_pages_per_source = min(5, max(2, math.ceil(max_candidates / 8)))
 
 ### Supabase URL Checker & Snapshot Caching
 The discovery engine integrates `SupabaseUrlChecker` ([`src/integrations/supabase/url_checker.py`](src/integrations/supabase/url_checker.py)):
-- **Read-Only Snapshot**: When Supabase duplicate checking is enabled, the checker loads a read-only snapshot of existing URLs from Supabase `public.articles`.
+- **Read-Only Snapshot**. Keyset pagination reads only `id,url,title,content_hash`, ordered by `id`, until an empty page. Short pages continue. Invalid metadata, access denial, network failures, cancellation, or a nonadvancing cursor produce an incomplete result. The snapshot indexes every matching ID and global hash visible to the configured RLS role.
 - **Duplicate Exclusion**: Candidate URLs that match existing stored records are filtered out. Excluded URLs are recorded in discovery diagnostics and excluded from the final selection table.
 - **Candidate Verification Column**: Candidates presented in the preview table display a `DB Status` of `"New"` (if verified absent from Supabase) or `"Unverified"` (if duplicate checking was bypassed).
 
 ### Per-Source Early Stopping
 During RSS iteration for a given source:
-- If an RSS offset query returns **0 new unique candidates**, the engine terminates pagination for that source immediately to prevent redundant network calls.
+- Legacy retains its existing combined cap and balanced merge. Targeted discovery retains per-source quotas and request and no-yield limits. A page with confirmed database or local duplicates can advance without consuming candidate quota.
+
+### Collection Identity and History
+
+`ArticleIdentity` and `IdentityIndex` in `src/collectors/identity.py` are shared by discovery, collection, history and upload. The batch checks submitted URLs before Chromium, checks the resolved article after navigation, and checks article-scoped identity and the existing content hash before comments. MSN ID equivalence requires a reliable article path and matching locale. Yahoo aliases require trusted article UUID evidence. A hash or title shared by independent discussion communities is diagnostic during collection.
+
+`DiscoveryConfiguration` and `InputProvenance` carry the frozen discovery settings to each article. Imports retain their original origin, and collection snapshots the URL list and its associations together. MSN freezes its compiled body before waiting on publication metadata and checks the final HTML against the readiness evidence. Yahoo selects metadata from an article-scoped JSON-LD entity and requires article evidence for fallback headlines.
+
+`src/collectors/history.py` publishes one directory per successful run, then atomically updates a versioned index of saved exports. Migration seeds history from usable existing exports with database status unknown. Missing or invalid exports lose their duplicate-suppression effect. The GUI reports corrupt history and preserves it for inspection.
 
 ### Link Cleaning & Tracking Parameter Stripping
 Discovered URLs pass through `clean_tracking_params()`:
@@ -261,11 +269,13 @@ To rebuild the standalone executable from source, activate the appropriate Pytho
 # 1. Activate the appropriate Python build environment
 .venv\Scripts\activate
 
-# 2. Run PyInstaller with isolated output directories
+# 2. Populate a browser-only cache and build into separate directories
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path (Get-Location).Path '.playwright-build'
+python -m playwright install chromium
 python -m PyInstaller --clean --distpath dist-new --workpath build-new NewsArticleCollector.spec
 ```
 
-The resulting verified executable will be generated at `dist-new/NewsArticleCollector.exe`.
+The resulting executable is generated at `dist-new/NewsArticleCollector.exe`.
 
 ---
 
@@ -300,18 +310,19 @@ The Supabase Compatibility and Staging Layer ([`src/integrations/supabase/`](src
 6. **Unique Index Enforcement**: `SupabaseValidator` validates staged datasets against unique indexes (`articles_url_unique_idx` and `articles_content_hash_unique_idx`).
 
 ### Desktop GUI Staging Preview (`src/gui/supabase_preview.py`)
-- **Tab 4 ("Supabase Articles Staging")**: Treeview table presenting all 14 `public.articles` schema columns in contract order with full un-truncated text detail inspection panel.
-- **Tab 5 ("Supabase Comments Staging")**: Treeview table presenting all 5 `public.comments` schema columns with full un-truncated text detail inspection panel.
+- **Tab 4 (Supabase Articles Staging)** presents the 16 supported article columns. `keyword` and `source_type` share the staging, verified CSV, and INSERT models. The two active platforms map to `Yahoo` and `MSN` with source type `News`. The mapper derives `published_date` from verified publication metadata and retains `updated_datetime` in the local model.
+- **Tab 5 ("Supabase Comments Staging")**: Treeview table presenting all 6 `public.comments` schema columns with full un-truncated text detail inspection panel.
 - **Validation Status & Gated Export**: A status indicator in Section 4 displays staging validation state. The "Export Supabase CSVs..." button is enabled when the dataset is valid or contains warnings.
 
 ### Direct Supabase Upload Architecture (`src/integrations/supabase/uploader.py`)
-- **Client-Safe Credentials**: Stores only public Project URL (`https://<ref>.supabase.co`) and Publishable/Anon Key in local `data/config/supabase_client_config.json` (git-ignored). Uses zero `service_role` keys.
+- **Client-Safe Credentials**: Stores only public Project URL (`https://<ref>.supabase.co`) and Publishable/Anon Key in local `data/config/supabase_client_config.json` (git-ignored). Supply a publishable or legacy anon key. See the [known limitations](README.md#security-and-privacy-limitations).
 - **Read-Only Pre-Upload Dry Run (`run_dry_run()`)**: Performs read-only GET queries prior to any database write. Guarantees ZERO write calls (POST/PATCH/DELETE) and classifies articles into Cases A-D:
-  - **Case A**: New article and hash $\rightarrow$ Queued for insert.
-  - **Case B**: URL and hash match same existing row $\rightarrow$ Mapped to existing ID; 0 article inserts needed.
-  - **Case C**: URL matches but content hash differs $\rightarrow$ Conflict warning; insert prohibited.
-  - **Case D**: URL matches row 1, hash matches row 2 $\rightarrow$ Ambiguous conflict; upload blocked.
-- **Real Database ID Translation**: Translates temporary negative staging IDs (`-1`, `-101`) to returned positive database IDs (`1001`, `5001`) via ID maps.
+  - **Case A**. Eligible new identity and hash.
+  - **Case B**. Verified same-platform identity with the same hash. Displays the existing ID and withholds comments.
+  - **Case C**. Matching identity with changed or missing content evidence. Withholds the article and comments.
+  - **Case D**. Ambiguous identity or hash belonging to an independent article. Withholds the article and comments from upload.
+- **Binding and Reconciliation**. Dry run validity is tied to the full dataset and connection. Execution refreshes verification and rereads after uniqueness conflicts or ambiguous responses. A newly observed row is recorded as existing or uncertain unless the write returned a confirmed ID.
+- **Real Database ID Translation**. Comments are eligible solely for confirmed fresh article inserts. Temporary staging IDs are translated to the returned positive IDs.
 - **Topological Level-Order Comment Insertion**: Root comments (`parent_comment_id is None`) are inserted first. Child replies are then inserted in level order using translated positive `parent_comment_id` values.
 - **User-Only Execution Policy**: All live Supabase operations are performed personally by the user.
 
@@ -321,6 +332,3 @@ The Supabase Compatibility and Staging Layer ([`src/integrations/supabase/`](src
 
 - 🏠 **[Project README](README.md)**: Overview, quick start, and system compatibility.
 - 📖 **[User Guide](USER_GUIDE.md)**: Operational guide and desktop user manual.
-- 📋 **[Agent Rules](AGENTS.md)**: Engineering governance, approval gates, and source boundaries.
-- 🗄️ **[Archived Project Plan](docs/archive/PLAN.md)**: Original prototype specification (Steps 1–26).
-- 🗄️ **[Archived Build Steps](docs/archive/BUILD_STEPS.md)**: Historical implementation log (Steps 1–31).

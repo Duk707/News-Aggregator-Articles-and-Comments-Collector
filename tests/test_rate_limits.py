@@ -135,8 +135,9 @@ def test_navigation_timeout_isolation():
         ),
         BrowserFetchResult(
             requested_url=urls[1],
+            final_url=urls[1],
             success=True,
-            html="<html><head><title>Success Article</title></head><body><article><p>Article body text.</p></article></body></html>",
+            html="<html><head><title>Success Article</title></head><body><article><h1>Success Article</h1><p>Article body text.</p></article></body></html>",
             retrieved_at="2026-09-26T00:00:00Z"
         )
     ]

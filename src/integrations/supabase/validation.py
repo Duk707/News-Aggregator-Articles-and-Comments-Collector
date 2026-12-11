@@ -1,6 +1,8 @@
 import re
 from typing import List, Tuple, Set, Dict, Any
 from src.integrations.supabase.models import SupabaseStagingDataset
+from src.collectors.identity import YAHOO, MSN, declared_article_platforms, platform_for_url
+from src.extraction.metadata import normalize_publication_datetime
 from src.utils.urls import validate_url
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -82,8 +84,10 @@ class SupabaseValidator:
                 # Scope domain check to Yahoo/MSN using existing adapter rules
                 src_art = staged_to_source.get(art.id)
                 if src_art:
-                    is_yahoo = (src_art.platform == "Yahoo News" or src_art.source_adapter == "YahooAdapter")
-                    is_msn = (src_art.platform == "MSN" or src_art.source_adapter == "MSNAdapter")
+                    declared = declared_article_platforms(src_art)
+                    platform = platform_for_url(url_clean)
+                    is_yahoo = YAHOO in declared
+                    is_msn = MSN in declared
 
                     if is_yahoo and not cls._get_yahoo_adapter().supports(url_clean):
                         errors.append(
@@ -93,6 +97,12 @@ class SupabaseValidator:
                         errors.append(
                             f"Article staging_id {art.id} platform '{src_art.platform}' requires a valid MSN URL supported by MSNAdapter, but found '{url_clean}'."
                         )
+                    elif platform and (declared != {platform} or src_art.platform != platform):
+                        errors.append(f"Article staging_id {art.id} has conflicting URL, platform, or adapter evidence.")
+                    if platform and declared == {platform}:
+                        expected = "Yahoo" if platform == YAHOO else "MSN"
+                        if (art.source, art.source_type) != (expected, "News"):
+                            errors.append(f"Article staging_id {art.id} requires source '{expected}' and source_type 'News'.")
 
         # 2. Unique index check: articles_content_hash_unique_idx
         seen_hashes: Dict[str, int] = {}
@@ -100,15 +110,18 @@ class SupabaseValidator:
             if art.content_hash:
                 chash = art.content_hash.strip()
                 if chash in seen_hashes:
-                    errors.append(
+                    warnings.append(
                         f"Duplicate content_hash '{chash}' detected across articles "
-                        f"(staging_ids {seen_hashes[chash]} and {art.id}). Violates articles_content_hash_unique_idx."
+                        f"(staging_ids {seen_hashes[chash]} and {art.id}). "
+                        "The dry run will exclude any conflict with articles_content_hash_unique_idx."
                     )
                 else:
                     seen_hashes[chash] = art.id
 
         # 3. Article body warnings
         for art in dataset.articles:
+            if not art.title or not art.title.strip():
+                warnings.append(f"Article staging_id {art.id} has no verified headline.")
             if not art.content or not art.content.strip():
                 warnings.append(f"Article staging_id {art.id} ('{art.title or art.url}') has empty content.")
 
@@ -152,7 +165,7 @@ class SupabaseValidator:
         # 6. Published date format check (DATE NULL: YYYY-MM-DD)
         for art in dataset.articles:
             if art.published_date and art.published_date.strip():
-                if not DATE_PATTERN.match(art.published_date.strip()):
+                if not DATE_PATTERN.fullmatch(art.published_date.strip()) or not normalize_publication_datetime(art.published_date):
                     errors.append(
                         f"Article staging_id {art.id} has invalid published_date format '{art.published_date}'. Expected YYYY-MM-DD."
                     )

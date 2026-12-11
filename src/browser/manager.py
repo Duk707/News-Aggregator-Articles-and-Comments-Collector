@@ -17,6 +17,7 @@ class BrowserFetchResult(BaseModel):
     error_type: Optional[str] = Field(default=None, description="Categorized error type (TIMEOUT, NAVIGATION_ERROR, ACCESS_DENIED, CAPTCHA_DETECTED)")
     error_message: Optional[str] = Field(default=None, description="Detailed error diagnostic message")
     retrieved_at: str = Field(description="ISO timestamp when retrieval took place")
+    diagnostic_notes: List[str] = Field(default_factory=list)
 
 
 class BrowserManager:

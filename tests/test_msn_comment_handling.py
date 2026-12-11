@@ -200,7 +200,7 @@ def test_msn_community_api_offline_fixtures(monkeypatch):
     # Comment 1 (Top Level)
     c1 = res.comments[0]
     assert c1.comment_id == "msn_c1_top"
-    assert c1.author_display_name == "Sarah Jenkins"
+    assert c1.author_display_name == "Fixture MSN Commenter A"
     assert c1.depth == 0
     assert c1.parent_comment_id is None
     assert c1.reactions == {"upvotes": 5}
@@ -209,7 +209,7 @@ def test_msn_community_api_offline_fixtures(monkeypatch):
     # Comment 2 (Reply)
     c2 = res.comments[1]
     assert c2.comment_id == "msn_r1_reply"
-    assert c2.author_display_name == "Tom Miller"
+    assert c2.author_display_name == "Fixture MSN Commenter B"
     assert c2.depth == 1
     assert c2.parent_comment_id == "msn_c1_top"
     assert c2.reactions == {"upvotes": 2}
@@ -260,7 +260,7 @@ def test_msn_community_api_wrapped_container_fixture(monkeypatch):
     # Top-level comment 1
     c1 = res.comments[0]
     assert c1.comment_id == "2107e432-4a30-42d2-93f4-c38c7db04569"
-    assert c1.author_display_name == "Jeffrey Redding"
+    assert c1.author_display_name == "Fixture MSN Commenter D"
     assert c1.comment_text.startswith("Warning Xi")
     assert c1.depth == 0
     assert c1.parent_comment_id is None
@@ -268,7 +268,7 @@ def test_msn_community_api_wrapped_container_fixture(monkeypatch):
     # Top-level comment 2 with unescaped HTML entity
     c2 = res.comments[1]
     assert c2.comment_id == "0391a6a5-b4fe-438b-bd3f-a9b713a1af44"
-    assert c2.author_display_name == "Jake Wilson"
+    assert c2.author_display_name == "Fixture MSN Commenter E"
     assert "'totally unacceptable'" in c2.comment_text
     assert "&apos;" not in c2.comment_text
 

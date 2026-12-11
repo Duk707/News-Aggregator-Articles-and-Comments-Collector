@@ -4,21 +4,27 @@ Built with standard Tkinter / ttk for cross-platform local desktop execution.
 Uses worker threads and queue polling to ensure UI responsiveness.
 """
 import os
+from collections import Counter
+from pathlib import Path
+from uuid import uuid4
 import sys
 import queue
 import threading
 import subprocess
 import webbrowser
+from datetime import datetime, timezone
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, scrolledtext
+from tkinter import ttk, messagebox, filedialog, scrolledtext, simpledialog
 from typing import List, Dict, Any, Optional
 
 from src.config import CollectorConfig
 from src.browser import BrowserManager
 from src.collectors.batch import BatchCollector
-from src.export import JSONExporter, CSVExporter
+from src.collectors.history import CollectionHistory, export_collection
+from src.collectors.identity import ArticleIdentity, IdentityIndex, IdentityRecord
 from src.models.summary import CollectionSummary
 from src.models.extraction import ExtractionResult
+from src.models.discovery_provenance import InputProvenance
 from src.discovery.search import CandidateDiscoverer
 from src.discovery.models import CandidateArticle
 from src.gui.validation import (
@@ -206,7 +212,7 @@ class CollectionApp:
     DEFAULT_OUTPUT_DIR = "data/output"
     DEFAULT_INPUT_FILE = "data/input/urls.txt"
 
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, *, recollection=None):
         self.root = root
         self.root.title("Adaptive News Article & Comment Collector")
         self.root.geometry("920x720")
@@ -214,12 +220,27 @@ class CollectionApp:
 
         self.queue: queue.Queue = queue.Queue()
         self.is_collecting = False
+        self.is_uploading = False
+        self.collection_cancel = threading.Event()
+        self.current_output_files = {}
         self.worker_thread: Optional[threading.Thread] = None
         self.current_results: List[ExtractionResult] = []
         self.current_staging_dataset: Optional[SupabaseStagingDataset] = None
         self.resizable_panels: List[ResizablePanel] = []
+        self.input_provenance: dict[str, InputProvenance] = {}
+        self.recollection = recollection
+        if recollection is not None:
+            self.DEFAULT_OUTPUT_DIR = str(recollection.output_root)
+            self.root.title("Allowlisted Metadata Recollection")
 
         self._create_widgets()
+        if recollection is not None:
+            self.chk_collection_db.state(["disabled"])
+            self.var_check_collection_db.set(True)
+            self.url_text.insert("1.0", "\n".join(recollection.inputs))
+            self.input_provenance.update(recollection.inputs)
+            self._append_log(f"Recollection scope: {len(recollection.inputs)} URLs, from {recollection.source_export}")
+            self._append_log(f"Isolated output: {recollection.output_root}. Supabase verification required.")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _update_workspace_geometry(self):
@@ -434,6 +455,8 @@ class CollectionApp:
             command=self._on_discover_candidates_clicked
         )
         btn_discover.pack(side=tk.RIGHT, padx=(4, 0))
+        if self.recollection is not None:
+            btn_discover.state(["disabled"])
 
         btn_load_file = ttk.Button(
             input_toolbar,
@@ -441,6 +464,8 @@ class CollectionApp:
             command=self._on_load_file_clicked
         )
         btn_load_file.pack(side=tk.RIGHT, padx=(4, 0))
+        if self.recollection is not None:
+            btn_load_file.state(["disabled"])
 
         btn_clear_urls = ttk.Button(
             input_toolbar,
@@ -448,6 +473,7 @@ class CollectionApp:
             command=self._on_clear_urls_clicked
         )
         btn_clear_urls.pack(side=tk.RIGHT)
+        ttk.Button(input_toolbar, text="Assign Keyword...", command=self._on_assign_keyword).pack(side=tk.RIGHT, padx=(4, 4))
 
         self.url_text = scrolledtext.ScrolledText(
             self.panel_input.content_frame,
@@ -456,11 +482,7 @@ class CollectionApp:
             font=("Consolas", 10)
         )
         self.url_text.pack(fill=tk.BOTH, expand=True)
-        self.url_text.insert(
-            tk.END,
-            "https://news.yahoo.com/article.html\n"
-            "https://www.msn.com/en-us/news/politics/here-are-the-dates-to-know-for-the-2026-midterm-elections/ar-AA1WCoGY\n"
-        )
+        self.url_text.bind("<<Modified>>", self._on_url_text_modified)
 
         # ---------------------------------------------------------------------
         # Section 2: Collection Parameters & Operational Controls Panel
@@ -478,33 +500,45 @@ class CollectionApp:
         cfg_grid.pack(fill=tk.X, expand=True)
 
         # Delay
-        ttk.Label(cfg_grid, text="Inter-Article Delay (sec):").grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        ttk.Label(cfg_grid, text="Inter-Article Delay (sec):").grid(row=0, column=0, sticky=tk.W, padx=(0, 4))
         self.ent_delay = ttk.Entry(cfg_grid, width=10)
         self.ent_delay.insert(0, "2.0")
-        self.ent_delay.grid(row=0, column=1, sticky=tk.W, padx=(0, 16), pady=2)
+        self.ent_delay.grid(row=0, column=1, sticky=tk.W, padx=(0, 16))
 
         # Max Articles
-        ttk.Label(cfg_grid, text="Max Articles (limit):").grid(row=0, column=2, sticky=tk.W, padx=(0, 4), pady=2)
+        ttk.Label(cfg_grid, text="Max Articles (limit):").grid(row=0, column=2, sticky=tk.W, padx=(0, 4))
         self.ent_max_articles = ttk.Entry(cfg_grid, width=10)
         self.ent_max_articles.insert(0, "50")
-        self.ent_max_articles.grid(row=0, column=3, sticky=tk.W, padx=(0, 16), pady=2)
+        self.ent_max_articles.grid(row=0, column=3, sticky=tk.W, padx=(0, 16))
 
         # Max Comments
-        ttk.Label(cfg_grid, text="Max Comments / Article:").grid(row=0, column=4, sticky=tk.W, padx=(0, 4), pady=2)
+        ttk.Label(cfg_grid, text="Max Comments / Article:").grid(row=0, column=4, sticky=tk.W, padx=(0, 4))
         self.ent_max_comments = ttk.Entry(cfg_grid, width=10)
         self.ent_max_comments.insert(0, "50")
-        self.ent_max_comments.grid(row=0, column=5, sticky=tk.W, padx=(0, 0), pady=2)
+        self.ent_max_comments.grid(row=0, column=5, sticky=tk.W)
 
         # Navigation Timeout
-        ttk.Label(cfg_grid, text="Navigation Timeout (sec):").grid(row=1, column=0, sticky=tk.W, padx=(0, 4), pady=4)
+        ttk.Label(cfg_grid, text="Navigation Timeout (sec):").grid(row=1, column=0, sticky=tk.W, padx=(0, 4))
         self.ent_timeout = ttk.Entry(cfg_grid, width=10)
         self.ent_timeout.insert(0, "30")
-        self.ent_timeout.grid(row=1, column=1, sticky=tk.W, padx=(0, 16), pady=4)
+        self.ent_timeout.grid(row=1, column=1, sticky=tk.W, padx=(0, 16))
 
         # Topic / Research Label (User-editable, optional, blank by default)
-        ttk.Label(cfg_grid, text="Topic / Research Label:").grid(row=1, column=2, sticky=tk.W, padx=(0, 4), pady=4)
+        ttk.Label(cfg_grid, text="Topic / Research Label:").grid(row=1, column=2, sticky=tk.W, padx=(0, 4))
         self.ent_topic = ttk.Entry(cfg_grid, width=32)
-        self.ent_topic.grid(row=1, column=3, columnspan=3, sticky=tk.W, pady=4)
+        self.ent_topic.grid(row=1, column=3, columnspan=3, sticky=tk.W)
+
+        try:
+            configured = load_supabase_config().is_configured()
+        except Exception:
+            configured = False
+        self.var_check_collection_db = tk.BooleanVar(value=configured)
+        self.var_retry_incomplete = tk.BooleanVar(value=False)
+        self.chk_collection_db = ttk.Checkbutton(cfg_grid, text="Verify collection against Supabase (read-only)",
+                                                 variable=self.var_check_collection_db)
+        self.chk_collection_db.grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(cfg_grid, text="Retry incomplete local collections",
+                        variable=self.var_retry_incomplete).grid(row=2, column=4, columnspan=2, sticky="w")
 
         # Execution Control & Progress Indicator row
         control_frame = ttk.Frame(self.panel_config.content_frame, padding="4")
@@ -516,6 +550,9 @@ class CollectionApp:
             command=self.on_start_clicked
         )
         self.btn_start.pack(side=tk.LEFT, padx=(0, 10))
+        self.btn_cancel_collection = ttk.Button(control_frame, text="Cancel", state=tk.DISABLED,
+                                                command=self.collection_cancel.set)
+        self.btn_cancel_collection.pack(side=tk.LEFT, padx=(0, 10))
 
         self.lbl_status = ttk.Label(control_frame, text="Status: Ready to collect", font=("Segoe UI", 9, "italic"))
         self.lbl_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -545,7 +582,7 @@ class CollectionApp:
 
         self.log_text = scrolledtext.ScrolledText(
             tab_logs,
-            height=5,
+            height=4,
             wrap=tk.WORD,
             font=("Consolas", 9),
             state=tk.DISABLED
@@ -637,7 +674,7 @@ class CollectionApp:
 
         self.panel_supabase_articles_tree = ResizablePanel(
             tab_supabase_articles,
-            text=" Supabase Articles Staging Table (14 Schema Columns) ",
+            text=" Supabase Articles Staging Table (16 Columns) ",
             min_width=440,
             min_height=80,
             on_resize_callback=self._on_supabase_articles_tree_resize
@@ -666,11 +703,17 @@ class CollectionApp:
             ("processing_status", "Proc Status", 85),
             ("processing_note", "Proc Note", 85),
             ("processed_at", "Processed At", 85),
-            ("is_relevant", "Is Relevant", 75)
+            ("is_relevant", "Is Relevant", 75),
+            ("keyword", "Keyword", 145),
+            ("source_type", "Source Type", 85),
         ]
         for col_id, col_name, col_width in sup_art_col_configs:
             self.supabase_articles_tree.heading(col_id, text=col_name)
             self.supabase_articles_tree.column(col_id, width=col_width, minwidth=40, stretch=True)
+        metadata_columns = ("id", "title", "source", "keyword", "source_type", "author", "published_date")
+        self.supabase_articles_tree.configure(displaycolumns=metadata_columns + tuple(
+            name for name in SUPABASE_ARTICLE_COLUMNS if name not in metadata_columns
+        ))
 
         v_scroll_sa = ttk.Scrollbar(self.panel_supabase_articles_tree.content_frame, orient=tk.VERTICAL, command=self.supabase_articles_tree.yview)
         h_scroll_sa = ttk.Scrollbar(self.panel_supabase_articles_tree.content_frame, orient=tk.HORIZONTAL, command=self.supabase_articles_tree.xview)
@@ -778,10 +821,11 @@ class CollectionApp:
 
         self.lbl_outputs = ttk.Label(
             out_layout,
-            text="Outputs will be saved to: data/output/articles.json, data/output/articles.csv, data/output/comments.csv",
-            font=("Segoe UI", 9)
+            text=("Saved verification runs use the isolated output folder." if self.recollection
+                  else "Saved runs appear in data/output/runs/"),
+            font=("Segoe UI", 9),
+            wraplength=450,
         )
-        self.lbl_outputs.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         btn_open_folder = ttk.Button(
             out_layout,
@@ -792,7 +836,7 @@ class CollectionApp:
 
         self.btn_export_supabase = ttk.Button(
             out_layout,
-            text="Export Supabase CSVs...",
+            text="Export Staging CSVs...",
             command=self._on_export_supabase_clicked,
             state=tk.DISABLED
         )
@@ -805,6 +849,7 @@ class CollectionApp:
             state=tk.DISABLED
         )
         self.btn_upload_supabase.pack(side=tk.RIGHT, padx=(4, 0))
+        self.lbl_outputs.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Sub-row in Section 4 for Supabase Validation Status
         sup_status_frame = ttk.Frame(self.panel_output.content_frame)
@@ -837,7 +882,38 @@ class CollectionApp:
     # -------------------------------------------------------------------------
     def _on_clear_urls_clicked(self):
         """Clears the URL input text area."""
+        self.input_provenance.clear()
         self.url_text.delete("1.0", tk.END)
+
+    def _sync_input_provenance(self, urls):
+        present = set(urls)
+        for url in self.input_provenance.keys() - present:
+            del self.input_provenance[url]
+
+    def _on_url_text_modified(self, _event=None):
+        if self.url_text.edit_modified():
+            self._sync_input_provenance(parse_url_input(self.url_text.get("1.0", tk.END)))
+            self.url_text.edit_modified(False)
+
+    def _on_assign_keyword(self):
+        if self.url_text.tag_ranges(tk.SEL):
+            text = self.url_text.get("sel.first linestart", "sel.last - 1 char lineend")
+        else:
+            text = self.url_text.get("insert linestart", "insert lineend")
+        urls = list(dict.fromkeys(parse_url_input(text)))
+        self._sync_input_provenance(parse_url_input(self.url_text.get("1.0", tk.END)))
+        candidates = {url: self.input_provenance.get(url, InputProvenance(origin="manual")) for url in urls}
+        editable = [url for url, origin in candidates.items() if origin.origin != "discovery" and not origin.discovery]
+        if not editable:
+            messagebox.showinfo("Assign Keyword", "Select manual or file-loaded URL lines to assign a keyword.", parent=self.root)
+            return
+        keyword = simpledialog.askstring("Assign Keyword", f"Keyword for {len(editable)} selected URL(s). Leave blank to clear.",
+                                         parent=self.root)
+        if keyword is not None:
+            value = keyword.strip() or None
+            for url in editable:
+                self.input_provenance[url] = candidates[url].model_copy(update={"assigned_keyword": value})
+            self._append_log(f"Manual keyword {value or '(NULL)'} assigned to {len(editable)} URL(s).")
 
     def _on_load_file_clicked(self):
         """Opens a file dialog to select a text file containing article URLs."""
@@ -851,14 +927,17 @@ class CollectionApp:
                 with open(file_path, "r", encoding="utf-8") as f:
                     content = f.read()
                 self.url_text.delete("1.0", tk.END)
+                self.input_provenance.clear()
                 self.url_text.insert(tk.END, content)
+                self.input_provenance.update({url: InputProvenance(origin="file") for url in parse_url_input(content)})
                 self._append_log(f"Loaded URLs from file: {file_path}")
             except Exception as e:
                 messagebox.showerror("File Read Error", f"Could not read selected file:\n{str(e)}")
 
     def _on_open_output_folder_clicked(self):
         """Opens the output directory in Windows Explorer or default file manager."""
-        out_dir = os.path.abspath(self.DEFAULT_OUTPUT_DIR)
+        last_saved = self.current_output_files.get("json")
+        out_dir = str(Path(last_saved).parent) if last_saved else os.path.abspath(self.DEFAULT_OUTPUT_DIR)
         if not os.path.exists(out_dir):
             os.makedirs(out_dir, exist_ok=True)
 
@@ -876,7 +955,7 @@ class CollectionApp:
         """
         Validates input configuration, disables Start button, and launches worker thread.
         """
-        if self.is_collecting:
+        if self.is_collecting or self.is_uploading:
             return
 
         # 1. Parse URLs
@@ -901,7 +980,17 @@ class CollectionApp:
             return
 
         # 3. Lock UI Controls
+        if self.recollection is not None and not self.recollection.allows(urls):
+            messagebox.showerror("Recollection scope", "The input contains URLs outside the reviewed recollection scope.")
+            return
+        self._sync_input_provenance(urls)
+        parsed_cfg["input_provenance"] = {url: self.input_provenance.get(url, InputProvenance(
+            origin="recollection" if self.recollection is not None else "manual")) for url in urls}
+        parsed_cfg["verify_database"] = self.recollection is not None or self.var_check_collection_db.get()
+        parsed_cfg["retry_incomplete"] = self.var_retry_incomplete.get()
+        self.collection_cancel.clear()
         self.is_collecting = True
+        self.btn_cancel_collection.config(state=tk.NORMAL)
         self.btn_start.config(state=tk.DISABLED)
         self.lbl_status.config(text=f"Status: Starting collection for {len(urls)} URL(s)...")
         self.progress_bar["value"] = 0
@@ -918,10 +1007,13 @@ class CollectionApp:
             foreground="#555555"
         )
         self.btn_export_supabase.config(state=tk.DISABLED)
+        self.btn_upload_supabase.config(state=tk.DISABLED)
         self.notebook.select(0)  # Switch to logs tab
 
         self._append_log(f"=== Starting Collection Run ===")
         self._append_log(f"Total Input URLs: {len(urls)}")
+        for origin, count in Counter(parsed_cfg["input_provenance"][url].origin for url in urls).items():
+            self._append_log(f"{origin}: {count} submitted")
         self._append_log(f"Topic / Label: {parsed_cfg.get('topic_query') or 'None'}")
         self._append_log(f"Parameters: Delay={parsed_cfg['inter_article_delay']}s, "
                          f"Max Articles={parsed_cfg['max_articles']}, "
@@ -948,61 +1040,83 @@ class CollectionApp:
         Communicates with UI exclusively via self.queue.
         """
         try:
-            delay = config_dict["inter_article_delay"]
-            max_art = config_dict["max_articles"]
-            max_comm = config_dict["max_comments_per_article"]
-            timeout_ms = config_dict["navigation_timeout_ms"]
-            topic_query = config_dict.get("topic_query")
+            recollection = getattr(self, "recollection", None)
+            if recollection is not None and (not recollection.allows(urls) or not config_dict.get("verify_database")):
+                raise ValueError("Recollection requires allowlisted URLs and fresh Supabase verification.")
+            provenance = config_dict.get("input_provenance", {})
+            manual = InputProvenance(origin="manual")
+            submitted = Counter(provenance.get(url, manual).origin for url in urls)
+            history = CollectionHistory(self.DEFAULT_OUTPUT_DIR)
+            local_index = history.index(retry_incomplete=config_dict.get("retry_incomplete", False))
+            for warning in dict.fromkeys(history.warnings):
+                self.queue.put(("STATUS", warning))
+            cancel = getattr(self, "collection_cancel", None)
+            verification = "Unchecked: database duplicate verification was not requested"
+            snapshot = None
+            if config_dict.get("verify_database"):
+                self.queue.put(("STATUS", "Collection preflight: reading Supabase article metadata (read-only)..."))
+                config = load_supabase_config()
+                if config.is_configured():
+                    snapshot = SupabaseUrlChecker(SupabaseClient(config=config)).fetch_accessible_snapshot(cancel_event=cancel)
+                if snapshot is None or not snapshot.is_verified_accessible:
+                    reason = snapshot.error_message if snapshot else "Supabase connection is not configured."
+                    verification = f"Stopped: database verification incomplete. {reason}"
+                    self.queue.put(("STATUS", verification))
+                    results = [ExtractionResult(requested_url=url, success=False,
+                                                error_message=verification, exclusion_stage="pre-navigation",
+                                                retrieved_at=datetime.now(timezone.utc).isoformat()) for url in urls]
+                    summary = BatchCollector.create_summary(results, topic_query=config_dict.get("topic_query"))
+                    summary.database_verification = verification
+                    summary.preflight_counts = {"submitted": len(urls), "accepted for extraction": 0}
+                    summary.submitted_by_origin = dict(submitted)
+                    self.queue.put(("COMPLETE", results, summary, {}, None, None))
+                    return
+                verification = f"{snapshot.status.value}: {snapshot.total_records_read} RLS-visible records examined"
+            self.queue.put(("STATUS", f"Collection preflight: {verification}"))
 
-            collector = BatchCollector()
+            collector = BatchCollector(browser_factory=BrowserManager)
+            preflight = {}
 
-            def progress_cb(index: int, total: int, res: Any):
-                self.queue.put(("PROGRESS", index, total, res))
+            def progress(index, total, result):
+                self.queue.put(("PROGRESS", index, total, result))
 
-            with BrowserManager(headless=True, navigation_timeout_ms=timeout_ms) as bm:
-                results = collector.collect_urls(
-                    urls=urls,
-                    browser_manager=bm,
-                    max_comments=max_comm,
-                    max_articles=max_art,
-                    inter_article_delay=delay,
-                    navigation_timeout_ms=timeout_ms,
-                    topic_query=topic_query,
-                    progress_callback=progress_cb
-                )
+            def preflight_ready(submitted, validated, eligible, exclusions):
+                preflight.update({"submitted": submitted, "validated": validated, "accepted for extraction": eligible})
+                count_message = f"Collection preflight: {submitted} submitted, {validated} valid, {eligible} eligible"
+                self.queue.put(("STATUS", f"{count_message}, {len(exclusions)} excluded before Chromium."))
 
-            # Perform Standard Exports
-            out_dir = self.DEFAULT_OUTPUT_DIR
-            os.makedirs(out_dir, exist_ok=True)
-            json_path = os.path.join(out_dir, "articles.json")
-
-            articles = [r.article for r in results if r.article]
-
-            JSONExporter.export_batch(articles, output_path=json_path)
-            csv_paths = CSVExporter.export(articles, output_dir=out_dir)
-
-            output_files = {
-                "json": json_path,
-                "articles_csv": csv_paths.get("articles_csv", os.path.join(out_dir, "articles.csv")),
-                "comments_csv": csv_paths.get("comments_csv", os.path.join(out_dir, "comments.csv"))
-            }
-
-            # Generate CollectionSummary
-            summary = BatchCollector.create_summary(results, output_files=output_files, topic_query=topic_query)
-
-            # Supabase Staging Layer Execution (Additive & Isolated)
-            staging_dataset = None
-            staging_error = None
-            if articles:
+            results = collector.collect_urls(
+                urls, max_comments=config_dict["max_comments_per_article"], max_articles=config_dict["max_articles"],
+                inter_article_delay=config_dict["inter_article_delay"], navigation_timeout_ms=config_dict["navigation_timeout_ms"],
+                topic_query=config_dict.get("topic_query"), progress_callback=progress,
+                supabase_snapshot=snapshot, local_index=local_index, preflight_callback=preflight_ready, cancel_event=cancel,
+                input_provenance=provenance,
+            )
+            articles = [result.article for result in results if result.success and result.article]
+            cancelled = cancel is not None and cancel.is_set()
+            output_files = export_collection(articles if not cancelled else [], self.DEFAULT_OUTPUT_DIR)
+            staging_dataset = staging_error = None
+            if output_files:
                 try:
                     staging_dataset = SupabaseMapper.build_staging_dataset(articles)
-                except Exception as stg_err:
-                    staging_error = str(stg_err)
-
+                except Exception as exc:
+                    staging_error = str(exc)
+            if output_files or any(result.fetch_error_type for result in results):
+                try:
+                    history.record_collection(results, output_files)
+                except (ValueError, OSError) as exc:
+                    self.queue.put(("STATUS", f"Local history not updated: {exc}"))
+            if cancelled:
+                self.queue.put(("STATUS", "Collection cancelled; no new dataset was published."))
+            summary = BatchCollector.create_summary(results, output_files=output_files, topic_query=config_dict.get("topic_query"))
+            summary.database_verification = verification
+            summary.preflight_counts = preflight
+            summary.submitted_by_origin = dict(submitted)
+            summary.accepted_by_origin = dict(Counter(provenance.get(art.requested_url, manual).origin for art in articles))
             self.queue.put(("COMPLETE", results, summary, output_files, staging_dataset, staging_error))
 
-        except Exception as e:
-            self.queue.put(("ERROR", str(e)))
+        except Exception as exc:
+            self.queue.put(("ERROR", str(exc)))
 
     # -------------------------------------------------------------------------
     # UI Thread Queue Polling & Renderer Updates
@@ -1016,7 +1130,10 @@ class CollectionApp:
                 msg = self.queue.get_nowait()
                 msg_type = msg[0]
 
-                if msg_type == "PROGRESS":
+                if msg_type == "STATUS":
+                    self._append_log(msg[1])
+                    self.lbl_status.config(text=msg[1])
+                elif msg_type == "PROGRESS":
                     _, index, total, res = msg
                     log_line = format_result_log_line(res, index, total)
                     self._append_log(log_line)
@@ -1032,25 +1149,26 @@ class CollectionApp:
                         staging_error = None
 
                     self.progress_bar["value"] = self.progress_bar["maximum"]
-                    self.lbl_status.config(text=f"Status: Collection Complete! ({len(results)} processed)")
-                    self._append_log(f"\n=== Collection Run Finished ===")
-                    self._append_log(f"Exported JSON: {output_files['json']}")
-                    self._append_log(f"Exported Articles CSV: {output_files['articles_csv']}")
-                    self._append_log(f"Exported Comments CSV: {output_files['comments_csv']}")
-
+                    completion = "Export complete" if output_files else "No new dataset exported"
+                    self.lbl_status.config(text=f"Status: {completion} ({len(results)} processed)")
+                    self._append_log(f"\n=== {completion} ===")
+                    if output_files:
+                        self.current_output_files = output_files.copy()
+                        run_folder = Path(output_files["json"]).parent
+                        filenames = ", ".join(Path(path).name for path in output_files.values())
+                        self.lbl_outputs.config(text=f"Run folder: {run_folder}\nFiles: {filenames}")
+                        for name, path in output_files.items():
+                            self._append_log(f"Exported {name}: {path}")
+                    else:
+                        self.lbl_outputs.config(text="No new dataset. Open Output Folder shows the last saved run or output root.")
                     self._display_summary(summary)
                     self._populate_results_table(results)
-                    self.lbl_outputs.config(
-                        text=f"Outputs generated:\n"
-                             f"• {output_files['json']}\n"
-                             f"• {output_files['articles_csv']}\n"
-                             f"• {output_files['comments_csv']}"
-                    )
 
                     # Update Supabase Staging UI State
                     self._handle_supabase_staging_complete(staging_dataset, staging_error)
 
                     self.is_collecting = False
+                    self.btn_cancel_collection.config(state=tk.DISABLED)
                     self.btn_start.config(state=tk.NORMAL)
                     return
 
@@ -1061,10 +1179,13 @@ class CollectionApp:
                     messagebox.showerror("Collection Error", f"An error occurred during collection:\n{err_text}")
 
                     self.is_collecting = False
+                    self.btn_cancel_collection.config(state=tk.DISABLED)
                     self.btn_start.config(state=tk.NORMAL)
                     return
 
                 elif msg_type == "SUPABASE_UPLOAD_COMPLETE":
+                    self.is_uploading = False
+                    self.btn_start.config(state=tk.NORMAL)
                     _, summary = msg
                     self.btn_upload_supabase.config(state=tk.NORMAL)
                     status_text = "Supabase Upload Complete (Success)" if summary.success else "Supabase Upload Completed with Issues"
@@ -1075,6 +1196,8 @@ class CollectionApp:
                     SupabaseUploadSummaryDialog(parent=self.root, summary=summary)
 
                 elif msg_type == "SUPABASE_UPLOAD_ERROR":
+                    self.is_uploading = False
+                    self.btn_start.config(state=tk.NORMAL)
                     _, err_text = msg
                     self.btn_upload_supabase.config(state=tk.NORMAL)
                     self.lbl_supabase_status.config(text=f"Supabase Upload Failed: {err_text}", foreground="red")
@@ -1084,7 +1207,7 @@ class CollectionApp:
         except queue.Empty:
             pass
 
-        if self.is_collecting:
+        if self.is_collecting or self.is_uploading:
             self.root.after(100, self._poll_queue)
 
     def _append_log(self, message: str):
@@ -1340,7 +1463,8 @@ class CollectionApp:
 
         target_dir = filedialog.askdirectory(
             title="Select Output Folder for Supabase Staging CSVs",
-            initialdir=os.path.abspath(self.DEFAULT_OUTPUT_DIR)
+            initialdir=str(Path(self.current_output_files["json"]).parent)
+            if self.current_output_files else os.path.abspath(self.DEFAULT_OUTPUT_DIR)
         )
         if not target_dir:
             return
@@ -1355,7 +1479,7 @@ class CollectionApp:
 
             messagebox.showinfo(
                 "Supabase Export Successful",
-                f"Successfully exported Supabase staging CSVs to:\n\n"
+                f"Saved local staging CSVs. Use the dry run for a database-verified insert subset.\n\n"
                 f"Articles: {art_csv}\n"
                 f"Comments: {cm_csv}"
             )
@@ -1384,6 +1508,10 @@ class CollectionApp:
         """
         Launches worker thread to execute direct upload to Supabase.
         """
+        if self.is_uploading or self.is_collecting:
+            return
+        self.is_uploading = True
+        self.btn_start.config(state=tk.DISABLED)
         self._append_log("\n=== Starting Direct Upload to Supabase ===")
         self.lbl_supabase_status.config(
             text="Supabase Upload: Upload in progress...",
@@ -1393,12 +1521,13 @@ class CollectionApp:
 
         thread = threading.Thread(
             target=self._worker_supabase_upload_task,
-            args=(self.current_staging_dataset, config, dry_run_result),
+            args=(self.current_staging_dataset, config, dry_run_result, self.current_output_files.get("json")),
             daemon=True
         )
         thread.start()
+        self.root.after(100, self._poll_queue)
 
-    def _worker_supabase_upload_task(self, dataset, config, dry_run_result):
+    def _worker_supabase_upload_task(self, dataset, config, dry_run_result, export_path=None):
         """
         Executes upload in background worker thread and posts summary to queue.
         """
@@ -1406,6 +1535,17 @@ class CollectionApp:
             client = SupabaseClient(config=config)
             uploader = SupabaseUploader(client=client)
             summary = uploader.execute_upload(dataset, dry_run_result=dry_run_result)
+            if export_path:
+                try:
+                    receipt = Path(export_path).with_name(f"upload-{uuid4().hex}.json")
+                    receipt.write_text(summary.model_dump_json(indent=2), encoding="utf-8")
+                    summary.logs.append(f"Local upload outcome record: {receipt}")
+                except (ValueError, OSError) as exc:
+                    summary.logs.append(f"Local upload receipt could not be saved: {exc}")
+                try:
+                    CollectionHistory(self.DEFAULT_OUTPUT_DIR).record_upload(export_path, dataset, summary)
+                except (ValueError, OSError) as exc:
+                    summary.logs.append(f"Local history upload status could not be updated: {exc}")
             self.queue.put(("SUPABASE_UPLOAD_COMPLETE", summary))
         except Exception as ex:
             self.queue.put(("SUPABASE_UPLOAD_ERROR", str(ex)))
@@ -1416,37 +1556,59 @@ class CollectionApp:
         CandidateDiscoveryDialog(
             parent=self.root,
             initial_topic=initial_topic,
-            on_import_callback=self._on_candidates_imported
+            on_import_callback=self._on_candidates_imported,
+            output_root=self.DEFAULT_OUTPUT_DIR
         )
 
-    def _on_candidates_imported(self, imported_urls: List[str], topic_query: str):
+    def _on_candidates_imported(self, candidates: List[CandidateArticle | str], topic_query: str):
         """Callback handling candidate URLs imported from the discovery dialog."""
-        if not imported_urls:
+        if not candidates:
             return
 
         current_content = self.url_text.get("1.0", tk.END).strip()
-        new_urls_str = "\n".join(imported_urls)
-
-        if current_content:
-            combined = current_content + "\n" + new_urls_str
-        else:
-            combined = new_urls_str
-
-        self.url_text.delete("1.0", tk.END)
-        self.url_text.insert(tk.END, combined + "\n")
+        present = IdentityIndex()
+        current_urls = parse_url_input(current_content)
+        self._sync_input_provenance(current_urls)
+        for url in current_urls:
+            identity = ArticleIdentity.from_url(url)
+            if identity.platform:
+                present.add(IdentityRecord(identity))
+        accepted = []
+        added = {}
+        for candidate in candidates:
+            url = candidate if isinstance(candidate, str) else candidate.url
+            identity = ArticleIdentity.from_url(url)
+            if identity.platform and not present.matches(identity):
+                present.add(IdentityRecord(identity))
+                accepted.append(url)
+                added[url] = InputProvenance(origin="discovery", discovery=None if isinstance(candidate, str) else candidate.provenance)
+        excluded = len(candidates) - len(accepted)
+        if excluded:
+            self._append_log(f"Import excluded {excluded} unsupported or repeated candidate URL(s).")
+        if not accepted:
+            return
+        prefix = "\n" if current_content and not self.url_text.get("1.0", "end-1c").endswith("\n") else ""
+        self.url_text.insert("end-1c", prefix + "\n".join(accepted) + "\n")
+        self.input_provenance.update(added)
 
         if topic_query and not self.ent_topic.get().strip():
             self.ent_topic.delete(0, tk.END)
             self.ent_topic.insert(0, topic_query)
 
-        self._append_log(f"Imported {len(imported_urls)} candidate URL(s) into input list.")
-        self.lbl_status.config(text=f"Status: Imported {len(imported_urls)} candidate URL(s). Ready to collect.")
+        for keyword, count in Counter(origin.keyword for origin in added.values()).items():
+            self._append_log(f"Imported {count} candidate URL(s). Discovery keyword: {keyword or '(NULL)'}.")
+        origin_totals = Counter(origin.keyword for origin in self.input_provenance.values() if origin.origin == "discovery")
+        self._append_log("Discovery inputs: " + ", ".join(f"{keyword or '(NULL)'} ({count})" for keyword, count in origin_totals.items()))
+        self.lbl_status.config(text=f"Status: Imported {len(accepted)} candidate URL(s). Ready to collect.")
 
     def on_close(self):
-        """Handles application shutdown when closing the main window."""
+        if self.is_uploading:
+            messagebox.showinfo("Upload in progress", "Wait for upload verification before closing.")
+            return
         if self.is_collecting:
-            if not messagebox.askyesno("Confirm Exit", "A collection run is currently in progress. Are you sure you want to exit?"):
-                return
+            self.collection_cancel.set()
+            self.lbl_status.config(text="Cancelling collection. Close after the current request finishes.")
+            return
         self.root.destroy()
 
 
@@ -1463,17 +1625,20 @@ class CandidateDiscoveryDialog(tk.Toplevel):
         on_import_callback=None,
         url_checker=None,
         http_fetcher=None,
-        supabase_config=None
+        supabase_config=None,
+        output_root="data/output"
     ):
         super().__init__(parent)
         self.title("Candidate Article Discovery & Preview")
         self.geometry("960x700")
         self.minsize(640, 480)
 
+        self.output_root = output_root
         self.on_import_callback = on_import_callback
         self.queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.is_discovering = False
+        self.preview_candidates: Dict[str, CandidateArticle] = {}
         self.discovered_candidates: List[CandidateArticle] = []
         self._url_checker_override = url_checker
         self._http_fetcher_override = http_fetcher
@@ -1486,8 +1651,8 @@ class CandidateDiscoveryDialog(tk.Toplevel):
         except Exception:
             supabase_configured = False
 
-        self.var_supabase_check = tk.BooleanVar(value=supabase_configured)
-        self.var_legacy_mode = tk.BooleanVar(value=False)
+        self.var_supabase_check = tk.BooleanVar(self, value=supabase_configured)
+        self.var_legacy_mode = tk.BooleanVar(self, value=False)
 
         self._create_widgets(initial_topic)
         self.protocol("WM_DELETE_WINDOW", self._on_close_dialog)
@@ -1530,12 +1695,12 @@ class CandidateDiscoveryDialog(tk.Toplevel):
         sources_subframe = ttk.Frame(grid)
         sources_subframe.grid(row=2, column=1, sticky=tk.W, pady=3)
 
-        self.var_yahoo = tk.BooleanVar(value=True)
-        self.var_msn = tk.BooleanVar(value=True)
+        self.var_yahoo = tk.BooleanVar(self, value=True)
+        self.var_msn = tk.BooleanVar(self, value=True)
 
-        self.var_target_yahoo = tk.StringVar(value="50")
-        self.var_target_msn = tk.StringVar(value="50")
-        self.var_max = tk.StringVar(value="20")
+        self.var_target_yahoo = tk.StringVar(self, value="50")
+        self.var_target_msn = tk.StringVar(self, value="50")
+        self.var_max = tk.StringVar(self, value="20")
 
         self.var_target_yahoo.trace_add("write", lambda *args: self._update_mode_description())
         self.var_target_msn.trace_add("write", lambda *args: self._update_mode_description())
@@ -1635,8 +1800,9 @@ class CandidateDiscoveryDialog(tk.Toplevel):
         table_group = ttk.LabelFrame(main_frame, text=" 2. Discovered Candidates Preview & Selection ", padding="8")
         table_group.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
-        columns = ("select", "platform", "db_status", "title", "pub_date", "domain", "url")
+        columns = ("select", "platform", "db_status", "title", "pub_date", "domain", "url", "keyword")
         self.tree = ttk.Treeview(table_group, columns=columns, show="headings", selectmode="extended")
+        self.tree.configure(displaycolumns=("select", "platform", "db_status", "keyword", "title", "pub_date", "domain", "url"))
 
         self.tree.heading("select", text="Select")
         self.tree.column("select", width=55, minwidth=40, stretch=False)
@@ -1652,6 +1818,8 @@ class CandidateDiscoveryDialog(tk.Toplevel):
         self.tree.column("domain", width=105, minwidth=80, stretch=False)
         self.tree.heading("url", text="Validated Article URL")
         self.tree.column("url", width=200, minwidth=100, stretch=True)
+        self.tree.heading("keyword", text="Discovery Keyword")
+        self.tree.column("keyword", width=130, minwidth=95, stretch=False)
 
         v_scroll = ttk.Scrollbar(table_group, orient=tk.VERTICAL, command=self.tree.yview)
         h_scroll = ttk.Scrollbar(table_group, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -1698,7 +1866,6 @@ class CandidateDiscoveryDialog(tk.Toplevel):
             self.ent_max.config(state=tk.NORMAL)
             self.ent_target_yahoo.config(state=tk.DISABLED)
             self.ent_target_msn.config(state=tk.DISABLED)
-            self.chk_supabase.config(state=tk.DISABLED)
         else:
             self.ent_max.config(state=tk.DISABLED)
             self.chk_supabase.config(state=tk.NORMAL)
@@ -1720,7 +1887,9 @@ class CandidateDiscoveryDialog(tk.Toplevel):
             max_raw = self.var_max.get().strip() if hasattr(self, "var_max") else (self.ent_max.get().strip() if hasattr(self, "ent_max") else "20")
             max_val = max_raw if max_raw else "[target unset]"
             self.lbl_mode_desc.config(
-                text=f"Legacy discovery mode: Find up to {max_val} total candidates across enabled sources (database check not used)."
+                text=(f"Legacy discovery mode: Find up to {max_val} total candidates across enabled sources. "
+                      + ("Excludes matches in RLS-visible Supabase records." if self.var_supabase_check.get()
+                         else "Database verification is off."))
             )
             return
 
@@ -1822,7 +1991,7 @@ class CandidateDiscoveryDialog(tk.Toplevel):
                 messagebox.showerror("Input Error", "At least one selected source must have a target greater than 0.")
                 return
 
-        do_supabase_check = self.var_supabase_check.get() and not is_legacy
+        do_supabase_check = self.var_supabase_check.get()
         if do_supabase_check:
             # Check local config without network request
             try:
@@ -1911,7 +2080,8 @@ class CandidateDiscoveryDialog(tk.Toplevel):
                 if self.cancel_event.is_set():
                     return
 
-                snapshot = checker.fetch_accessible_snapshot()
+                snapshot = (checker.fetch_accessible_snapshot() if self._url_checker_override is not None
+                            else checker.fetch_accessible_snapshot(cancel_event=self.cancel_event))
 
                 if self.cancel_event.is_set():
                     return
@@ -1938,6 +2108,8 @@ class CandidateDiscoveryDialog(tk.Toplevel):
             if self.cancel_event.is_set():
                 return
 
+            history = CollectionHistory(self.output_root)
+            local_index = history.index()
             discoverer = CandidateDiscoverer()
             cands = discoverer.discover(
                 query=query,
@@ -1951,12 +2123,15 @@ class CandidateDiscoveryDialog(tk.Toplevel):
                 exclude_keywords=exc_kws,
                 supabase_snapshot=snapshot,
                 http_fetcher=self._http_fetcher_override,
-                cancel_event=self.cancel_event
+                cancel_event=self.cancel_event,
+                local_index=local_index
             )
 
             if self.cancel_event.is_set():
                 return
 
+            if history.warnings:
+                discoverer.last_diagnostics.local_history_warnings = list(dict.fromkeys(history.warnings))
             self._safe_queue_put(("DONE", cands, query, discoverer.last_diagnostics))
         except Exception as e:
             if not self.cancel_event.is_set():
@@ -2027,7 +2202,7 @@ class CandidateDiscoveryDialog(tk.Toplevel):
                         self.txt_diagnostics.insert(
                             tk.END,
                             f"Supabase Verification Error:\n{err_msg}\n\n"
-                            "Targeted discovery halted because complete accessible snapshot was not retrieved."
+                            "Discovery halted because a complete accessible snapshot was not retrieved."
                         )
                         self.txt_diagnostics.config(state=tk.DISABLED)
 
@@ -2089,6 +2264,7 @@ class CandidateDiscoveryDialog(tk.Toplevel):
                     self.is_discovering = False
 
                     # Populate treeview
+                    self.preview_candidates = {str(i): candidate for i, candidate in enumerate(cands)}
                     for item in self.tree.get_children():
                         self.tree.delete(item)
 
@@ -2102,7 +2278,8 @@ class CandidateDiscoveryDialog(tk.Toplevel):
                             c.title,
                             pub_str,
                             c.source_domain,
-                            c.url
+                            c.url,
+                            (c.provenance.configuration.keyword or "(NULL)") if c.provenance else "(NULL)",
                         ))
                     return
 
@@ -2129,20 +2306,23 @@ class CandidateDiscoveryDialog(tk.Toplevel):
                 pass
 
     def _on_import_clicked(self):
-        selected_urls = []
+        selected_candidates = []
         for item in self.tree.get_children():
             vals = self.tree.item(item, "values")
             if vals[0] == "[X]":
-                url = vals[6]  # URL is index 6
-                selected_urls.append(url)
+                selected_candidates.append(self.preview_candidates.get(item, vals[6]))
 
-        if not selected_urls:
+        if not selected_candidates:
             messagebox.showwarning("No Selection", "Please select at least one candidate article to import.")
             return
 
-        query = self.ent_query.get().strip()
+        # The dialog's controls may have changed since these rows were fetched.
+        query = next((candidate.provenance.configuration.query or "" for candidate in selected_candidates
+                      if isinstance(candidate, CandidateArticle) and candidate.provenance), "")
+        if all(isinstance(candidate, str) for candidate in selected_candidates):
+            query = self.ent_query.get().strip()
         if self.on_import_callback:
-            self.on_import_callback(selected_urls, query)
+            self.on_import_callback(selected_candidates, query)
 
         self.destroy()
 

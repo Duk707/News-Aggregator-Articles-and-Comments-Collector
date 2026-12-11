@@ -105,6 +105,8 @@ def format_result_log_line(result: ExtractionResult, index: int, total: int) -> 
         return f"{prefix} SUCCESS ({platform}): \"{title_snippet}\" - {comments_info}"
     elif result.comments_status == CommentStatus.UNSUPPORTED:
         return f"{prefix} UNSUPPORTED: {result.requested_url} ({result.error_message or 'No adapter'})"
+    elif result.duplicate_source:
+        return f"{prefix} DUPLICATE ({result.exclusion_stage}): {result.requested_url} | {result.error_message}"
     elif "Duplicate" in (result.error_message or ""):
         return f"{prefix} DUPLICATE: {result.requested_url} (Skipped)"
     elif "limit reached" in (result.error_message or "").lower():
@@ -196,6 +198,9 @@ def format_article_detail_text(result: ExtractionResult) -> str:
             f"Platform:           {art.platform or 'Unknown'}",
             f"Source Adapter:     {art.source_adapter or 'N/A'}",
             f"Original Publisher: {art.original_publisher or 'N/A'}",
+            f"Input origin:       {art.input_provenance.origin if art.input_provenance else 'Unknown'}",
+            f"Keyword:            {art.keyword or '(NULL)'}",
+            f"Source Type:        {art.source_type or 'N/A'}",
             f"Title:              {art.title or 'N/A'}",
             f"Author:             {art.author or 'N/A'}",
             f"Publication Time:   {art.publication_datetime or 'N/A'}",

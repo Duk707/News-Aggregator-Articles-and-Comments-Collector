@@ -19,7 +19,7 @@ def test_metadata_extractor_yahoo_observed_fixture():
     metadata = MetadataExtractor.extract(html)
 
     assert metadata.title == "AI Tools Transform K-12 Classrooms"
-    assert metadata.author == "Jane Doe"
+    assert metadata.author == "Fixture Yahoo Reporter"
     assert metadata.publication_datetime == "2026-09-25T14:30:00Z"
     assert metadata.original_publisher == "Associated Press"
     assert metadata.canonical_url == "https://news.yahoo.com/ai-tools-transform-k12-classrooms-12345.html"
@@ -36,7 +36,7 @@ def test_metadata_extractor_msn_observed_fixture():
     metadata = MetadataExtractor.extract(html)
 
     assert metadata.title == "MSN Digital Learning Software Advances"
-    assert metadata.author == "Claire Carter"
+    assert metadata.author == "Fixture MSN Reporter"
     assert metadata.original_publisher == "Washington Examiner"
     assert metadata.publication_datetime == "2026-09-24T10:00:00Z"
     assert metadata.canonical_url == "https://www.msn.com/en-us/news/technology/classroom-tech-advances/ar-AA1WCoGY"

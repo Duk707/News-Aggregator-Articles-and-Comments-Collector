@@ -28,7 +28,9 @@ class SupabaseCSVExporter:
         "processing_status",
         "processing_note",
         "processed_at",
-        "is_relevant"
+        "is_relevant",
+        "keyword",
+        "source_type",
     ]
 
     COMMENT_FIELDNAMES = [
@@ -89,7 +91,9 @@ class SupabaseCSVExporter:
                     "processing_status": art.processing_status or "",
                     "processing_note": art.processing_note or "",
                     "processed_at": art.processed_at or "",
-                    "is_relevant": str(art.is_relevant) if art.is_relevant is not None else ""
+                    "is_relevant": str(art.is_relevant) if art.is_relevant is not None else "",
+                    "keyword": art.keyword or "",
+                    "source_type": art.source_type or "",
                 }
                 writer_art.writerow(row)
 

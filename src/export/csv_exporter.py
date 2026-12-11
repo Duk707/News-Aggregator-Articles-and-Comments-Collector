@@ -1,4 +1,6 @@
 import os
+from collections import Counter
+from src.collectors.identity import platform_for_url
 import csv
 from typing import Optional, List, Dict, Any, Union
 from src.models.article import Article
@@ -30,7 +32,11 @@ class CSVExporter:
         "comment_count_reported",
         "comments_collected",
         "extraction_method",
-        "diagnostic_notes"
+        "diagnostic_notes",
+        "keyword",
+        "source_type",
+        "input_origin",
+        "input_provenance",
     ]
 
     COMMENT_FIELDNAMES = [
@@ -73,6 +79,13 @@ class CSVExporter:
             article_list = [articles]
         else:
             article_list = articles
+        join_candidates = [
+            art.canonical_url if art.canonical_url and platform_for_url(art.canonical_url) == art.platform
+            else art.requested_url for art in article_list
+        ]
+        counts = Counter(join_candidates)
+        join_keys = [key if counts[key] == 1 else article.requested_url
+                     for article, key in zip(article_list, join_candidates)]
 
         articles_path = os.path.join(output_dir, articles_filename)
         comments_path = os.path.join(output_dir, comments_filename)
@@ -86,8 +99,7 @@ class CSVExporter:
             )
             writer_art.writeheader()
 
-            for art in article_list:
-                article_id = art.canonical_url or art.requested_url
+            for art, article_id in zip(article_list, join_keys):
                 row = {
                     "article_id": article_id,
                     "platform": art.platform,
@@ -107,7 +119,11 @@ class CSVExporter:
                     "comment_count_reported": str(art.comment_count_reported) if art.comment_count_reported is not None else "",
                     "comments_collected": str(art.comments_collected),
                     "extraction_method": art.extraction_method or "",
-                    "diagnostic_notes": " | ".join(art.diagnostic_notes) if art.diagnostic_notes else ""
+                    "diagnostic_notes": " | ".join(art.diagnostic_notes) if art.diagnostic_notes else "",
+                    "keyword": art.keyword or "",
+                    "source_type": art.source_type or "",
+                    "input_origin": art.input_provenance.origin if art.input_provenance else "",
+                    "input_provenance": art.input_provenance.model_dump_json() if art.input_provenance else "",
                 }
                 writer_art.writerow(row)
 
@@ -120,8 +136,7 @@ class CSVExporter:
             )
             writer_comm.writeheader()
 
-            for art in article_list:
-                article_id = art.canonical_url or art.requested_url
+            for art, article_id in zip(article_list, join_keys):
                 for comm in art.comments:
                     row = {
                         "comment_id": comm.comment_id,

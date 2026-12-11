@@ -2,6 +2,7 @@ from typing import Optional, List
 from pydantic import BaseModel, Field
 from src.models.comment_status import CommentStatus
 from src.models.comment import Comment
+from src.models.discovery_provenance import InputProvenance
 
 
 class Article(BaseModel):
@@ -11,6 +12,8 @@ class Article(BaseModel):
     platform: str = Field(description="Name of the news platform (e.g., Yahoo News, MSN)")
     source_adapter: str = Field(description="Class name of the adapter handling this platform")
     requested_url: str = Field(description="Initial URL requested for collection")
+    resolved_url: Optional[str] = None
+    platform_article_key: Optional[tuple[str, str, str]] = None
     canonical_url: Optional[str] = Field(default=None, description="Canonical URL resolved from HTML/meta")
     original_publisher: Optional[str] = Field(default=None, description="Original content publisher (e.g., Reuters, AP)")
     title: Optional[str] = Field(default=None, description="Article title/headline")
@@ -19,6 +22,9 @@ class Article(BaseModel):
     updated_datetime: Optional[str] = Field(default=None, description="Last updated timestamp if available")
     article_text: Optional[str] = Field(default=None, description="Cleaned main body text of the article")
     language: Optional[str] = Field(default=None, description="Language code (e.g., en-US)")
+    input_provenance: InputProvenance | None = None
+    keyword: str | None = None
+    source_type: str | None = None
     topic_query: Optional[str] = Field(
         default=None,
         alias="topic/query",

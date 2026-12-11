@@ -26,7 +26,7 @@ def test_wonkhe_extraction_with_fixture():
     article = res.article
     assert article is not None
     assert article.title == "ChatGPT, assessment and cheating – have we tried trusting students?"
-    assert article.author == "Debbie McVitty"
+    assert article.author == "Fixture Policy Author"
     assert article.original_publisher == "Wonkhe"
     assert "Generative AI tools raise fundamental questions" in article.article_text
     
@@ -36,10 +36,10 @@ def test_wonkhe_extraction_with_fixture():
     
     c1 = article.comments[0]
     assert c1.author_display_name == "Andy"
-    assert "Great article that recognises" in c1.comment_text
+    assert "Fixture comment that recognises" in c1.comment_text
     assert c1.published_datetime == "20 Feb 2023"
     
     c2 = article.comments[1]
-    assert c2.author_display_name == "Stephen Powell"
-    assert "Students of marketing related subjects" in c2.comment_text
+    assert c2.author_display_name == "Fixture Policy Commenter B"
+    assert "Fixture response about marketing students" in c2.comment_text
     assert c2.published_datetime == "20 Feb 2023"

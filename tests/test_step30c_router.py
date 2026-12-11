@@ -8,7 +8,7 @@ from src.collectors.legistar import LegistarAdapter
 
 
 def test_router_supports_granicus_ideas_and_legistar():
-    router = SourceRouter()
+    router = SourceRouter([GranicusIdeasAdapter(), LegistarAdapter()])
 
     # 1. Granicus Ideas routing
     granicus_url = "https://ousd.granicusideas.com/meetings/2989/agenda_items/6a7902467d79659707005b5d"
@@ -28,7 +28,7 @@ def test_router_supports_granicus_ideas_and_legistar():
 
 
 def test_router_post_fetch_probe_granicus_ideas():
-    router = SourceRouter()
+    router = SourceRouter([GranicusIdeasAdapter(), LegistarAdapter()])
 
     url = "https://civicportal.org/item/123"
     html = '<html><head><meta name="generator" content="GranicusIdeas v2.0"></head><body>Item</body></html>'

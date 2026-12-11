@@ -8,6 +8,7 @@ from unittest.mock import patch, MagicMock
 from src.integrations.supabase.config import SupabaseClientConfig
 from src.integrations.supabase.client import SupabaseClient
 from src.integrations.supabase.uploader import SupabaseUploader
+from src.integrations.supabase.mapper import SupabaseMapper
 from src.integrations.supabase.models import SupabaseStagingDataset, SupabaseArticleRow, SupabaseCommentRow
 
 
@@ -28,7 +29,8 @@ class TestSupabaseUploader(unittest.TestCase):
                     source="Yahoo News",
                     url="https://news.yahoo.com/test-article-1",
                     title="Test Article Title",
-                    content="Clean article text content."
+                    content="Clean article text content.",
+                    content_hash=SupabaseMapper.compute_content_hash("Clean article text content.")
                 )
             ],
             comments=[
@@ -131,53 +133,42 @@ class TestSupabaseUploader(unittest.TestCase):
     @patch("src.integrations.supabase.client.requests.post")
     @patch("src.integrations.supabase.client.requests.get")
     def test_upload_case_b_existing_article_link(self, mock_get, mock_post):
-        # Dry run GET returns existing article matching URL
-        mock_get_resp = MagicMock()
-        mock_get_resp.status_code = 200
-        mock_get_resp.json.return_value = [{
-            "id": 999,
-            "url": "https://news.yahoo.com/test-article-1",
-            "title": "Test Article Title"
+        existing = MagicMock(status_code=200)
+        existing.json.return_value = [{
+            "id": 999, "url": "https://news.yahoo.com/test-article-1", "title": "Test Article Title",
+            "content_hash": self.sample_dataset.articles[0].content_hash,
         }]
-        mock_get.return_value = mock_get_resp
-
-        # Comments POST responses
-        mock_post_cmt1 = MagicMock()
-        mock_post_cmt1.status_code = 201
-        mock_post_cmt1.json.return_value = [{"id": 301}]
-
-        mock_post_cmt2 = MagicMock()
-        mock_post_cmt2.status_code = 201
-        mock_post_cmt2.json.return_value = [{"id": 302}]
-
-        mock_post.side_effect = [mock_post_cmt1, mock_post_cmt2]
+        empty = MagicMock(status_code=200)
+        empty.json.return_value = []
+        mock_get.side_effect = [existing, empty, existing, empty]
 
         dry_run = self.uploader.run_dry_run(self.sample_dataset)
         self.assertEqual(dry_run.article_case_b_links, 1)
-
         summary = self.uploader.execute_upload(self.sample_dataset, dry_run_result=dry_run)
 
-        self.assertTrue(summary.success)
         self.assertEqual(summary.articles_inserted, 0)
         self.assertEqual(summary.articles_linked, 1)
-        self.assertEqual(summary.comments_inserted, 2)
-        self.assertEqual(summary.staging_article_id_map[-1], 999)
+        self.assertEqual(summary.article_results[0].real_id, 999)
+        self.assertEqual(summary.comments_skipped, 2)
+        self.assertEqual(summary.comments_inserted, 0)
+        self.assertNotIn(-1, summary.staging_article_id_map)
+        mock_post.assert_not_called()
 
     @patch("src.integrations.supabase.client.requests.get")
-    def test_upload_case_d_title_conflict_block(self, mock_get):
-        # Dry run GET returns existing article matching title under DIFFERENT url
-        mock_get_resp = MagicMock()
-        mock_get_resp.status_code = 200
-        mock_get_resp.json.return_value = [{
-            "id": 888,
-            "url": "https://different.domain.com/other-url",
-            "title": "Test Article Title"
+    def test_dry_run_title_collision_is_diagnostic(self, mock_get):
+        existing = MagicMock(status_code=200)
+        existing.json.return_value = [{
+            "id": 888, "url": "https://www.msn.com/en-us/news/other/article/ar-AA1WCoGY",
+            "title": "Test Article Title", "content_hash": "other-hash",
         }]
-        mock_get.return_value = mock_get_resp
+        empty = MagicMock(status_code=200)
+        empty.json.return_value = []
+        mock_get.side_effect = [existing, empty]
 
         dry_run = self.uploader.run_dry_run(self.sample_dataset)
-        self.assertEqual(dry_run.article_case_d_blocks, 1)
-        self.assertFalse(dry_run.can_proceed)
+        self.assertEqual(dry_run.article_case_a_inserts, 1)
+        self.assertTrue(dry_run.can_proceed)
+        self.assertIn("Possible title collision", dry_run.article_conflict_messages[-1])
 
     @patch("src.integrations.supabase.client.requests.post")
     @patch("src.integrations.supabase.client.requests.get")
@@ -228,7 +219,7 @@ class TestSupabaseUploader(unittest.TestCase):
 
         dataset = SupabaseStagingDataset(
             articles=[
-                SupabaseArticleRow(id=-1, source="Granicus", url="https://ousd.granicusideas.com/item/1", title="Item 1", published_date="2026-08-12")
+                SupabaseArticleRow(id=-1, source="MSN", url="https://www.msn.com/en-us/news/other/item/ar-AA1WCoGY", title="Item 1", published_date="2026-08-12")
             ],
             comments=[
                 SupabaseCommentRow(id=-10, article_id=-1, text="Comment missing date", created_at=None, published_date=None),

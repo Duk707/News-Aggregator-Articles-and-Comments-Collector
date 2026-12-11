@@ -15,6 +15,10 @@ class ExtractionResult(BaseModel):
     error_message: Optional[str] = Field(default=None, description="Error message if extraction failed")
     diagnostic_notes: List[str] = Field(default_factory=list, description="Collection and diagnostic notes")
     retrieved_at: str = Field(description="ISO timestamp of collection run")
+    exclusion_stage: Optional[str] = None
+    duplicate_source: Optional[str] = None
+    matched_database_id: Optional[int] = None
+    fetch_error_type: Optional[str] = None
 
     model_config = {
         "populate_by_name": True,

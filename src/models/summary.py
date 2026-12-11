@@ -17,6 +17,12 @@ class CollectionSummary(BaseModel):
     invalid_urls: int = Field(description="Count of URLs with invalid/malformed syntax")
     unsupported_sources: int = Field(description="Count of URLs from unsupported news domains")
     duplicates_skipped: int = Field(description="Count of duplicate URLs skipped after first occurrence")
+    duplicate_stages: Dict[str, int] = Field(default_factory=dict)
+    duplicate_sources: Dict[str, int] = Field(default_factory=dict)
+    preflight_counts: Dict[str, int] = Field(default_factory=dict)
+    submitted_by_origin: Dict[str, int] = Field(default_factory=dict)
+    accepted_by_origin: Dict[str, int] = Field(default_factory=dict)
+    database_verification: str = "Not requested"
     run_limit_skipped: int = Field(description="Count of supported URLs skipped because max_articles limit was reached")
 
     articles_with_comments_available: int = Field(description="Count of articles with CommentStatus.AVAILABLE")
@@ -52,6 +58,8 @@ class CollectionSummary(BaseModel):
         articles_with_inaccessible_comments = 0
         total_comments_collected = 0
         status_counts: Dict[str, int] = {st.value: 0 for st in CommentStatus}
+        duplicate_stages = {}
+        duplicate_sources = {}
 
         for r in results:
             msg = (r.error_message or "").lower()
@@ -60,13 +68,25 @@ class CollectionSummary(BaseModel):
             # Categorize non-attempted URLs
             if not r.success and "invalid or malformed url syntax" in msg:
                 invalid_urls += 1
-            elif not r.success and ("unsupported news website domain" in msg or "unsupported domain" in msg or "no registered adapter supported domain" in notes_str):
+            elif not r.success and ("unsupported news website domain" in msg or "unsupported domain" in msg
+                                    or r.fetch_error_type == "UNSUPPORTED_REDIRECT"):
                 unsupported_sources += 1
-            elif not r.success and ("duplicate url skipped" in msg or "duplicate url" in notes_str):
+                if r.fetch_error_type == "UNSUPPORTED_REDIRECT":
+                    articles_attempted += 1
+            elif not r.success and (r.duplicate_source or "duplicate url skipped" in msg or "duplicate url" in notes_str):
                 duplicates_skipped += 1
+                stage = r.exclusion_stage or "pre-navigation"
+                source = r.duplicate_source or "within-run"
+                duplicate_stages[stage] = duplicate_stages.get(stage, 0) + 1
+                duplicate_sources[source] = duplicate_sources.get(source, 0) + 1
+                if stage != "pre-navigation":
+                    articles_attempted += 1
 
-            elif not r.success and ("batch article collection limit reached" in msg or "max_articles limit" in notes_str):
+            elif not r.success and ("batch article collection limit reached" in msg or "max_articles limit" in notes_str
+                                    or "browser attempt limit" in msg):
                 run_limit_skipped += 1
+            elif not r.success and r.exclusion_stage == "pre-navigation":
+                continue
             elif r.success and r.article:
                 # Supported article attempt succeeded
                 articles_attempted += 1
@@ -108,6 +128,8 @@ class CollectionSummary(BaseModel):
             invalid_urls=invalid_urls,
             unsupported_sources=unsupported_sources,
             duplicates_skipped=duplicates_skipped,
+            duplicate_stages=duplicate_stages,
+            duplicate_sources=duplicate_sources,
             run_limit_skipped=run_limit_skipped,
             articles_with_comments_available=articles_with_comments_available,
             articles_with_no_comments=articles_with_no_comments,
@@ -143,6 +165,15 @@ class CollectionSummary(BaseModel):
             f"Total comments collected:                    {self.total_comments_collected}",
             "-------------------------------------------------------"
         ]
+        lines.append(f"Database verification: {self.database_verification}")
+        for origin, submitted in self.submitted_by_origin.items():
+            lines.append(f"Input origin {origin}: {submitted} submitted, {self.accepted_by_origin.get(origin, 0)} collected")
+        for label, count in self.preflight_counts.items():
+            lines.append(f"Preflight {label}: {count}")
+        for label in ("pre-navigation", "after-navigation", "before-comments"):
+            lines.append(f"Duplicate skips {label}: {self.duplicate_stages.get(label, 0)}")
+        for label in ("Supabase", "local history", "within-run"):
+            lines.append(f"Duplicate skips from {label}: {self.duplicate_sources.get(label, 0)}")
 
         if self.output_files:
             lines.append("Output locations:")

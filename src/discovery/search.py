@@ -13,23 +13,13 @@ import requests
 
 from src.collectors.router import SourceRouter
 from src.discovery.models import CandidateArticle, DiscoveryRunDiagnostics, SourceDiscoveryDiagnostics
-from src.utils.urls import normalize_url
+from src.utils.urls import clean_tracking_params, normalize_url
+from src.collectors.identity import ArticleIdentity, canonicalize_url_key, PLATFORMS
+from src.models.discovery_provenance import DiscoveryConfiguration, DiscoveryProvenance
 
 
-def _canonicalize_key(url_str: str) -> str:
-    """
-    Lazily imports and applies canonicalize_url_key to avoid circular imports.
-    Returns canonical key or empty string if canonicalization fails.
-    Never silently falls back to raw URL strings.
-    """
-    if not url_str or not isinstance(url_str, str) or not url_str.strip():
-        return ""
-    try:
-        from src.integrations.supabase.url_checker import canonicalize_url_key
-        key = canonicalize_url_key(url_str)
-        return key or ""
-    except Exception:
-        return ""
+def _canonicalize_key(url_str):
+    return canonicalize_url_key(url_str)
 
 
 def is_valid_rss_xml(text: str) -> Tuple[bool, Optional[ET.Element], str]:
@@ -58,51 +48,6 @@ def is_valid_rss_xml(text: str) -> Tuple[bool, Optional[ET.Element], str]:
 
     return True, root, "valid"
 
-
-
-KNOWN_TRACKING_PARAMS: Set[str] = {
-    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-    "ncid", "gclid", "fbclid", "ref_", "guccounter", "guce_referrer",
-    "guce_referrer_sig", "src", "soc_src", "soc_trk"
-}
-
-
-def clean_tracking_params(url_str: str) -> str:
-    """
-    Cleans known analytics and tracking parameters from a URL while preserving
-    functional query parameters required for article resolution.
-    Unwraps search click redirect wrappers (e.g. Bing News RSS apiclick.aspx?url=...).
-    """
-    if not url_str:
-        return ""
-
-    parsed = urllib.parse.urlparse(url_str)
-    # Unwrap Bing News apiclick.aspx wrapper links safely
-    if "apiclick.aspx" in parsed.path or "bing.com" in parsed.netloc:
-        query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-        if "url" in query_params and query_params["url"]:
-            unwrapped = urllib.parse.unquote(query_params["url"][0])
-            parsed = urllib.parse.urlparse(unwrapped)
-
-    if not parsed.query:
-        return urllib.parse.urlunparse(parsed)
-
-    query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-    cleaned_params = {}
-    for key, values in query_params.items():
-        if key.lower() not in KNOWN_TRACKING_PARAMS:
-            cleaned_params[key] = values
-
-    cleaned_query = urllib.parse.urlencode(cleaned_params, doseq=True)
-    cleaned_url = urllib.parse.urlunparse((
-        parsed.scheme,
-        parsed.netloc,
-        parsed.path,
-        parsed.params,
-        cleaned_query,
-        parsed.fragment
-    ))
-    return cleaned_url
 
 
 def parse_rfc822_date(date_str: Optional[str]) -> Optional[datetime]:
@@ -190,6 +135,7 @@ class CandidateDiscoverer:
         supabase_snapshot: Optional[Any] = None,
         http_fetcher: Optional[Callable[..., Any]] = None,
         cancel_event: Optional[threading.Event] = None,
+        local_index=None,
     ) -> List[CandidateArticle]:
         """
         Executes news discovery over public RSS feed using source-specific sub-queries,
@@ -207,9 +153,10 @@ class CandidateDiscoverer:
 
         is_targeted_mode = (target_yahoo is not None or target_msn is not None)
 
-        if is_targeted_mode and supabase_snapshot is not None:
+        if supabase_snapshot is not None:
             raw_status = getattr(supabase_snapshot, "status", "UNKNOWN")
             status_val = raw_status.value if hasattr(raw_status, "value") else str(raw_status)
+            run_diag.db_records_examined = getattr(supabase_snapshot, "total_records_read", 0)
             run_diag.db_verification_status = status_val
             run_diag.yahoo.db_verification_status = status_val
             run_diag.msn.db_verification_status = status_val
@@ -224,8 +171,18 @@ class CandidateDiscoverer:
             run_diag.msn.db_verification_status = "disabled"
 
         clean_query = query.strip() if query else ""
-        clean_includes = [k.strip() for k in (include_keywords or []) if k.strip()]
+        include_keywords = tuple(k.strip() for k in (include_keywords or ()) if k.strip())
+        exclude_keywords = tuple(k.strip() for k in (exclude_keywords or ()) if k.strip())
+        clean_includes = list(include_keywords)
         mode_upper = (include_keyword_mode or "ANY").strip().upper()
+        configuration = DiscoveryConfiguration(include_keywords=include_keywords, exclude_keywords=exclude_keywords,
+                                               query=clean_query or None, matching_mode="ALL" if mode_upper == "ALL" else "ANY")
+
+        def with_provenance(candidates):
+            for candidate in candidates:
+                candidate.provenance = DiscoveryProvenance(configuration=configuration,
+                                                           original_candidate_url=candidate.original_url or candidate.url)
+            return candidates
 
         if not clean_query and not clean_includes:
             run_diag.overall_termination = "empty_query"
@@ -260,6 +217,7 @@ class CandidateDiscoverer:
         total_requests = 0
         last_request_time: Optional[float] = None
         abort_all = False
+        seen_platform_keys = set()
 
         if not is_targeted_mode:
             # ================= LEGACY MODE =================
@@ -273,12 +231,16 @@ class CandidateDiscoverer:
                 pool = source_pools[site_term]
                 src_diag = run_diag.yahoo if "yahoo" in site_term else run_diag.msn
                 src_terminated_reason = "completed_all_pages"
+                if abort_all:
+                    src_diag.termination_reason = "http_blocked"
+                    continue
 
                 if cancel_event is not None and cancel_event.is_set():
                     src_diag.termination_reason = "cancelled"
                     break
 
                 for offset in offsets:
+                    known_before = src_diag.db_duplicates_excluded + src_diag.local_duplicates_excluded
                     if cancel_event is not None and cancel_event.is_set():
                         src_terminated_reason = "cancelled"
                         break
@@ -338,6 +300,12 @@ class CandidateDiscoverer:
                             else:
                                 resp = requests.get(self.BING_NEWS_RSS_URL, params=params, headers=headers, timeout=timeout_sec)
 
+                            if resp.status_code in (403, 429):
+                                src_diag.network_errors += 1
+                                src_terminated_reason = "http_blocked"
+                                run_diag.overall_termination = "http_blocked"
+                                abort_all = True
+                                break
                             if resp.status_code == 200 and resp.text:
                                 is_valid, root_elem, val_err = is_valid_rss_xml(resp.text)
                                 if not is_valid:
@@ -359,7 +327,10 @@ class CandidateDiscoverer:
                                     end_date=end_date,
                                     seen_urls=seen_urls,
                                     source_diagnostics=src_diag,
-                                    use_canonical_keys=False
+                                    supabase_snapshot=supabase_snapshot,
+                                    use_canonical_keys=True,
+                                    seen_platform_keys=seen_platform_keys,
+                                    local_index=local_index
                                 )
                                 for c in batch:
                                     pool.append(c)
@@ -381,7 +352,11 @@ class CandidateDiscoverer:
                         src_terminated_reason = "cancelled"
                         break
 
+                    if abort_all:
+                        break
                     if new_candidates_on_offset == 0:
+                        if src_diag.db_duplicates_excluded + src_diag.local_duplicates_excluded > known_before:
+                            continue
                         if offset_had_network_error and not offset_successful_fetch:
                             src_terminated_reason = "network_error"
                         elif offset_had_xml_error and not offset_successful_fetch:
@@ -408,10 +383,11 @@ class CandidateDiscoverer:
                             break
 
             run_diag.total_candidates_returned = len(merged_candidates)
+            run_diag.combined_shortfall = max(0, max_candidates - len(merged_candidates))
 
             if cancel_event is not None and cancel_event.is_set():
                 run_diag.overall_termination = "cancelled"
-            else:
+            elif not abort_all:
                 total_net_errs = run_diag.yahoo.network_errors + run_diag.msn.network_errors
                 total_xml_errs = run_diag.yahoo.xml_parse_errors + run_diag.msn.xml_parse_errors
                 if total_net_errs > 0 or total_xml_errs > 0:
@@ -419,7 +395,7 @@ class CandidateDiscoverer:
                 else:
                     run_diag.overall_termination = "completed"
 
-            return merged_candidates
+            return with_provenance(merged_candidates)
 
         # ================= TARGETED MODE =================
         HARD_PAGE_LIMIT = 15
@@ -481,6 +457,7 @@ class CandidateDiscoverer:
             consecutive_zero_yield = 0
 
             for offset in offsets:
+                known_before = src_diag.db_duplicates_excluded + src_diag.local_duplicates_excluded
                 if cancel_event is not None and cancel_event.is_set():
                     src_terminated_reason = "cancelled"
                     run_diag.overall_termination = "cancelled"
@@ -577,7 +554,9 @@ class CandidateDiscoverer:
                                 source_diagnostics=src_diag,
                                 supabase_snapshot=supabase_snapshot,
                                 use_canonical_keys=True,
-                                platform_quotas=current_quotas
+                                platform_quotas=current_quotas,
+                                seen_platform_keys=seen_platform_keys,
+                                local_index=local_index
                             )
 
                             for c in batch:
@@ -613,7 +592,7 @@ class CandidateDiscoverer:
                     src_terminated_reason = "target_reached"
                     break
 
-                if new_candidates_on_offset > 0:
+                if new_candidates_on_offset > 0 or src_diag.db_duplicates_excluded + src_diag.local_duplicates_excluded > known_before:
                     consecutive_zero_yield = 0
                     src_diag.consecutive_zero_yield_pages = 0
                 else:
@@ -698,7 +677,7 @@ class CandidateDiscoverer:
                 else:
                     run_diag.overall_termination = "target_not_met"
 
-        return merged_candidates
+        return with_provenance(merged_candidates)
 
     def parse_xml_candidates(
         self,
@@ -717,6 +696,8 @@ class CandidateDiscoverer:
         supabase_snapshot: Optional[Any] = None,
         use_canonical_keys: bool = False,
         platform_quotas: Optional[Dict[str, int]] = None,
+        seen_platform_keys=None,
+        local_index=None,
     ) -> List[CandidateArticle]:
         """
         Parses candidate articles from an RSS XML string fixture or live HTTP response,
@@ -746,6 +727,8 @@ class CandidateDiscoverer:
         if seen_urls is None:
             seen_urls = set()
         timestamp = datetime.now(timezone.utc).isoformat()
+        if seen_platform_keys is None:
+            seen_platform_keys = set()
 
         items = root.findall(".//item")
         if source_diagnostics:
@@ -807,6 +790,22 @@ class CandidateDiscoverer:
 
             actual_platform = routing_result.platform_name or "Unknown"
 
+            if (actual_platform not in PLATFORMS
+                    or (actual_platform == "Yahoo News" and not include_yahoo)
+                    or (actual_platform == "MSN" and not include_msn)):
+                if source_diagnostics:
+                    source_diagnostics.rejected_unsupported_urls += 1
+                continue
+            identity = ArticleIdentity.from_url(normalized_link)
+            if identity.platform != actual_platform:
+                if source_diagnostics:
+                    source_diagnostics.rejected_unsupported_urls += 1
+                continue
+            if identity.platform_key and identity.platform_key in seen_platform_keys:
+                if source_diagnostics:
+                    source_diagnostics.repeated_urls_in_search += 1
+                continue
+
             # 3. Date Parsing & Conservative Date Range Filtering
             dt_item = parse_rfc822_date(raw_pub_date)
             iso_pub_date = dt_item.isoformat() if dt_item else None
@@ -838,26 +837,29 @@ class CandidateDiscoverer:
                         source_diagnostics.rejected_keywords += 1
                     continue
 
-            # 5. Supabase Snapshot Duplicate Exclusion
+            if local_index is not None and local_index.matches(identity):
+                if source_diagnostics:
+                    source_diagnostics.local_duplicates_excluded += 1
+                continue
+
+            db_status = "unverified"
             if supabase_snapshot is not None:
-                if hasattr(supabase_snapshot, "is_duplicate") and supabase_snapshot.is_duplicate(normalized_link):
+                identity_matches = getattr(supabase_snapshot, "identity_matches", None)
+                hits = identity_matches(identity) if identity_matches else ()
+                old_duplicate = not hits and supabase_snapshot.is_duplicate(normalized_link)
+                old_match = supabase_snapshot.get_match(normalized_link) if old_duplicate else None
+                if hits or old_duplicate:
                     if source_diagnostics:
                         source_diagnostics.db_duplicates_excluded += 1
-                        stored_url = None
-                        if hasattr(supabase_snapshot, "get_match"):
-                            try:
-                                match_record = supabase_snapshot.get_match(normalized_link)
-                                stored_url = getattr(match_record, "original_url", None) if match_record is not None else None
-                            except Exception:
-                                stored_url = None
                         source_diagnostics.db_excluded_urls.append({
                             "candidate_url": normalized_link,
-                            "stored_url": stored_url
+                            "stored_url": hits[0].record.identity.url if hits else getattr(old_match, "original_url", None),
+                            "database_id": ", ".join(str(hit.record.id) for hit in hits) if hits else (
+                                str(old_match.id) if old_match else None),
+                            "reason": hits[0].reason if hits else "canonical URL",
                         })
                     continue
                 db_status = "db_verified_new"
-            else:
-                db_status = "unverified"
 
             # Check platform quota if provided (Correction 3)
             if platform_quotas is not None:
@@ -872,6 +874,8 @@ class CandidateDiscoverer:
             else:
                 seen_urls.add(normalized_link)
 
+            if identity.platform_key:
+                seen_platform_keys.add(identity.platform_key)
             if platform_quotas is not None:
                 platform_quotas[actual_platform] -= 1
 
@@ -880,6 +884,7 @@ class CandidateDiscoverer:
             candidate = CandidateArticle(
                 title=raw_title,
                 url=normalized_link,
+                original_url=raw_link,
                 platform=actual_platform,
                 source_domain=parsed_domain,
                 snippet=raw_snippet,
